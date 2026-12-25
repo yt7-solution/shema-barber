@@ -1,0 +1,6 @@
+{
+  "name": "ሸማ ባርበር",
+  "description": "ሸማ ባርበር — ዘመናዊ የኢትዮጵያ ፀጉር ማስተካከያ ቤት። በመሸብለል የሚታይ የ180 ምስሎች ትዕይንት።",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
