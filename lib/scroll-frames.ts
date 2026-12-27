@@ -51,7 +51,7 @@ export function getFrameTimestamp(frame: number): string {
 export function getFrameUrl(frame: number, isMobile: boolean): string {
   const t = getFrameTimestamp(frame);
   if (isMobile) {
-    return `https://res.cloudinary.com/bfeayeay/video/upload/so_${t},c_crop,w_864,h_1080,x_528,y_0/c_scale,w_720/q_auto/v1798194335/barbershop_final.webp`;
+    return `https://res.cloudinary.com/bfeayeay/video/upload/so_${t},c_crop,w_864,h_1080,x_528,y_0/c_scale,w_540/q_auto:eco/v1798194335/barbershop_final.webp`;
   }
   return `https://res.cloudinary.com/bfeayeay/video/upload/so_${t},w_1280,q_auto/v1798194335/barbershop_final.webp`;
 }

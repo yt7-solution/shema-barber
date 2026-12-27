@@ -8,16 +8,124 @@
 
 @layer base {
   html {
-    background-color: #ffffff;
-    color: #111110;
+    background-color: #070707;
+    color: #f1eee8;
     overflow-x: clip;
   }
 
   body {
     margin: 0;
     font-family: var(--font-noto-sans-ethiopic), "Noto Sans Ethiopic", sans-serif;
+    font-weight: 700;
     overflow-x: clip;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-weight: 900;
+  }
+}
+
+/* Direct-DOM theme hooks updated from rAF without React state updates */
+.shema-header {
+  background-color: #ffffff;
+  color: #17110d;
+  border-bottom: 1px solid transparent;
+  transition: background-color 260ms ease, color 260ms ease, border-color 260ms ease;
+}
+
+@media (min-width: 768px) {
+  .shema-header[data-theme="light"],
+  .shema-header[data-theme="dark"] {
+    background-color: transparent;
+  }
+}
+
+.shema-header[data-theme="dark"] {
+  background-color: #0a0a0a;
+  color: #f1eee8;
+}
+
+@media (min-width: 768px) {
+  .shema-header[data-theme="dark"] {
+    background-color: transparent;
+  }
+}
+
+.shema-header[data-theme="sheet"] {
+  background-color: #070707;
+  color: #f1eee8;
+  border-bottom-color: rgba(200, 153, 74, 0.25);
+}
+
+@media (min-width: 768px) {
+  .shema-header[data-theme="sheet"] {
+    background-color: rgba(7, 7, 7, 0.94);
+    backdrop-filter: blur(10px);
+  }
+}
+
+.shema-ruler .shema-tick-major {
+  background-color: rgba(23, 17, 13, 0.55);
+  transition: background-color 260ms ease;
+}
+
+.shema-ruler .shema-tick-minor {
+  background-color: rgba(23, 17, 13, 0.22);
+  transition: background-color 260ms ease;
+}
+
+.shema-ruler[data-theme="dark"] .shema-tick-major {
+  background-color: rgba(241, 238, 232, 0.65);
+}
+
+.shema-ruler[data-theme="dark"] .shema-tick-minor {
+  background-color: rgba(241, 238, 232, 0.25);
+}
+
+/* Compositor-only soft pulse for floating voice button */
+@keyframes voice-pulse {
+  0% {
+    transform: scale(1);
+    opacity: 0.55;
+  }
+  70% {
+    transform: scale(1.22);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(1.22);
+    opacity: 0;
+  }
+}
+
+.shema-voice-pulse {
+  animation: voice-pulse 2.2s cubic-bezier(0.2, 0.6, 0.35, 1) infinite;
+}
+
+/* Compositor-only scroll mouse dot animation */
+@keyframes mouse-wheel-drop {
+  0%, 100% {
+    transform: translate3d(0, 0, 0);
+    opacity: 1;
+  }
+  55% {
+    transform: translate3d(0, 8px, 0);
+    opacity: 0.35;
+  }
+}
+
+.shema-mouse-dot {
+  animation: mouse-wheel-drop 1.7s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .shema-voice-pulse,
+  .shema-mouse-dot {
+    animation: none;
   }
 }

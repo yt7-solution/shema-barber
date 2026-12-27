@@ -1,13 +1,13 @@
 export interface EthiopianDate {
   year: number;
   month: number; // 1..13 (13 = Pagume)
-  day: number;   // 1..30 (or 5/6 in Pagume)
+  day: number; // 1..30 (or 5/6 in Pagume)
 }
 
 export interface GregorianDate {
   year: number;
   month: number; // 1..12
-  day: number;   // 1..31
+  day: number; // 1..31
 }
 
 export const ETHIOPIAN_MONTHS: readonly string[] = [
@@ -24,6 +24,21 @@ export const ETHIOPIAN_MONTHS: readonly string[] = [
   'ሐምሌ',
   'ነሐሴ',
   'ጳጉሜን',
+] as const;
+
+const GREGORIAN_MONTHS_SHORT: readonly string[] = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
 ] as const;
 
 // Monday-first headers matching standard Ethiopian week layout
@@ -65,7 +80,11 @@ export function gregorianToJdn(year: number, month: number, day: number): number
 }
 
 export function jdnToGregorian(jdn: number): GregorianDate {
-  const f = jdn + 1401 + Math.floor((Math.floor((4 * jdn + 274277) / 146097) * 3) / 4) - 38;
+  const f =
+    jdn +
+    1401 +
+    Math.floor((Math.floor((4 * jdn + 274277) / 146097) * 3) / 4) -
+    38;
   const e = 4 * f + 3;
   const g = Math.floor((e % 1461) / 4);
   const h = 5 * g + 2;
@@ -108,9 +127,10 @@ export function gregorianToEthiopian(date: Date): EthiopianDate {
   return jdnToEthiopian(jdn);
 }
 
-export function ethiopianToGregorianDate(et: EthiopianDate): Date {
-  const g = jdnToGregorian(ethiopianToJdn(et.year, et.month, et.day));
-  return new Date(g.year, g.month - 1, g.day);
+export function getEthiopianWeekdayIndex(et: EthiopianDate): number {
+  // Pure integer weekday: Sun=0..Sat=6 (timezone- and locale-independent)
+  const jdn = ethiopianToJdn(et.year, et.month, et.day);
+  return (jdn + 1) % 7;
 }
 
 export function isEthiopianLeapYear(year: number): boolean {
@@ -128,7 +148,7 @@ export function getFirstWeekdayOffsetMondayFirst(
   year: number,
   month: number
 ): number {
-  const jsDay = ethiopianToGregorianDate({ year, month, day: 1 }).getDay();
+  const jsDay = getEthiopianWeekdayIndex({ year, month, day: 1 });
   // Convert Sun=0..Sat=6 -> Mon=0..Sun=6
   return (jsDay + 6) % 7;
 }
@@ -140,8 +160,7 @@ export function compareEthiopianDates(a: EthiopianDate, b: EthiopianDate): numbe
 }
 
 export function formatEthiopianDate(et: EthiopianDate): string {
-  const weekday =
-    ETHIOPIAN_WEEKDAYS_FULL[ethiopianToGregorianDate(et).getDay()];
+  const weekday = ETHIOPIAN_WEEKDAYS_FULL[getEthiopianWeekdayIndex(et)] ?? '';
   const monthName = ETHIOPIAN_MONTHS[et.month - 1] ?? '';
   return `${weekday}፣ ${monthName} ${et.day} ${et.year} ዓ.ም.`;
 }
@@ -152,12 +171,9 @@ export function formatEthiopianMonthYear(year: number, month: number): string {
 }
 
 export function formatGregorianShort(et: EthiopianDate): string {
-  const g = ethiopianToGregorianDate(et);
-  return g.toLocaleDateString('en-GB', {
-    day: 'numeric',
-    month: 'short',
-    year: 'numeric',
-  });
+  const g = jdnToGregorian(ethiopianToJdn(et.year, et.month, et.day));
+  const monthName = GREGORIAN_MONTHS_SHORT[g.month - 1] ?? '';
+  return `${g.day} ${monthName} ${g.year}`;
 }
 
 export function shiftEthiopianMonth(

@@ -9,7 +9,7 @@ interface ClippedHeadlineProps {
   label?: string;
   title: string;
   as?: 'h1' | 'h2' | 'h3';
-  tone?: 'dark' | 'light';
+  tone?: 'dark-surface' | 'light-surface';
   align?: 'center' | 'left';
   size?: 'hero' | 'section';
   triggerInView?: boolean;
@@ -21,13 +21,13 @@ export default function ClippedHeadline({
   label,
   title,
   as = 'h2',
-  tone = 'dark',
+  tone = 'dark-surface',
   align = 'left',
   size = 'section',
   triggerInView = true,
   className = '',
 }: ClippedHeadlineProps) {
-  const isLightText = tone === 'light';
+  const isOnDark = tone === 'dark-surface';
   const alignClass =
     align === 'center'
       ? 'items-center text-center'
@@ -35,8 +35,8 @@ export default function ClippedHeadline({
 
   const headingSize =
     size === 'hero'
-      ? 'text-[clamp(2.4rem,6.5vw,5.4rem)] leading-[1.12] tracking-[-0.025em]'
-      : 'text-[clamp(2rem,4.5vw,3.75rem)] leading-[1.14] tracking-[-0.02em]';
+      ? 'text-[clamp(2.5rem,6.8vw,5.5rem)] leading-[1.12] tracking-[-0.025em]'
+      : 'text-[clamp(2.2rem,4.8vw,4.25rem)] leading-[1.14] tracking-[-0.022em]';
 
   const HeadingTag = motion[as];
 
@@ -44,30 +44,30 @@ export default function ClippedHeadline({
     <div className={`flex flex-col ${alignClass} ${className}`}>
       {label ? (
         <motion.div
-          initial={{ opacity: 0, y: 12 }}
+          initial={{ opacity: 0, y: 10 }}
           {...(triggerInView
             ? {
                 whileInView: { opacity: 1, y: 0 },
-                viewport: { once: true, amount: 0.4 },
+                viewport: { once: true, amount: 'some' },
               }
             : { animate: { opacity: 1, y: 0 } })}
-          transition={{ duration: 0.65, ease: CLIPPED_REVEAL_EASE }}
-          className={`mb-3 flex items-center gap-3 text-xs font-semibold tracking-[0.18em] transition-colors duration-500 sm:text-[13px] ${
-            isLightText ? 'text-[#f7f5f0]/80' : 'text-[#111110]/65'
+          transition={{ duration: 0.55, ease: CLIPPED_REVEAL_EASE }}
+          className={`mb-2.5 flex items-center gap-3 text-xs font-bold tracking-[0.18em] sm:text-sm ${
+            isOnDark ? 'text-[#C8994A]' : 'text-[#8A6220]'
           }`}
         >
           <span
             aria-hidden="true"
-            className={`h-px w-8 shrink-0 transition-colors duration-500 sm:w-10 ${
-              isLightText ? 'bg-[#f7f5f0]/60' : 'bg-[#111110]/45'
+            className={`h-px w-8 shrink-0 sm:w-10 ${
+              isOnDark ? 'bg-[#C8994A]/80' : 'bg-[#8A6220]/70'
             }`}
           />
           <span className="whitespace-nowrap">{label}</span>
           {align === 'center' ? (
             <span
               aria-hidden="true"
-              className={`h-px w-8 shrink-0 transition-colors duration-500 sm:w-10 ${
-                isLightText ? 'bg-[#f7f5f0]/60' : 'bg-[#111110]/45'
+              className={`h-px w-8 shrink-0 sm:w-10 ${
+                isOnDark ? 'bg-[#C8994A]/80' : 'bg-[#8A6220]/70'
               }`}
             />
           ) : null}
@@ -77,16 +77,16 @@ export default function ClippedHeadline({
       <div className="overflow-hidden py-1">
         <HeadingTag
           id={id}
-          initial={{ y: '110%' }}
+          initial={{ opacity: 0, y: '65%' }}
           {...(triggerInView
             ? {
-                whileInView: { y: '0%' },
-                viewport: { once: true, amount: 0.35 },
+                whileInView: { opacity: 1, y: '0%' },
+                viewport: { once: true, amount: 'some' },
               }
-            : { animate: { y: '0%' } })}
-          transition={{ duration: 0.8, ease: CLIPPED_REVEAL_EASE }}
-          className={`font-black [text-wrap:balance] transition-colors duration-500 ${headingSize} ${
-            isLightText ? 'text-[#f7f5f0]' : 'text-[#111110]'
+            : { animate: { opacity: 1, y: '0%' } })}
+          transition={{ duration: 0.72, ease: CLIPPED_REVEAL_EASE }}
+          className={`font-black [text-wrap:balance] ${headingSize} ${
+            isOnDark ? 'text-[#F1EEE8]' : 'text-[#17110D]'
           }`}
         >
           {title}

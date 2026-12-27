@@ -1,18 +1,19 @@
 'use client';
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Menu, X } from 'lucide-react';
 import {
   MOBILE_BREAKPOINT,
-  SCENE_CHAPTERS,
   TOTAL_FRAMES,
-  buildFrameLoadOrder,
-  findNearestLoadedFrameIndex,
-  getChapterForFrame,
   getFrameUrl,
   isLightFrame,
-  type SceneChapter,
 } from '@/lib/scroll-frames';
 import {
   BARBERSHOP_STYLES,
@@ -22,131 +23,570 @@ import {
 import { CLIPPED_REVEAL_EASE } from '@/components/ClippedHeadline';
 import StyleCard from '@/components/StyleCard';
 
-const PRIORITY_CONCURRENCY = 6;
-const REMAINDER_CONCURRENCY = 4;
-const MAX_DPR = 2;
-const RULER_TICKS = 25;
-const RULER_HEIGHT_PX = 168;
+const RULER_TICKS = 21;
+const RULER_HEIGHT_PX = 148;
+const ACTIVE_SCRUB_VH = 800;
+const MOBILE_NAV_HEIGHT_PX = 64;
 
-const CHAPTER_LABELS: Record<SceneChapter['id'], string> = {
-  opening: 'ምዕራፍ 01',
-  chair: 'ምዕራፍ 02',
-  style: 'ምዕራፍ 03',
-  reveal: 'ምዕራፍ 04',
-};
+// Keep ~30 decoded ImageBitmaps around the current frame
+const MAX_DECODED_BITMAPS = 30;
+const BITMAP_WINDOW_RADIUS = 14;
+const DECODE_CONCURRENCY_DESKTOP = 5;
+const DECODE_CONCURRENCY_MOBILE = 3;
+const WARM_CONCURRENCY_DESKTOP = 4;
+const WARM_CONCURRENCY_MOBILE = 3;
 
-const CHAPTER_JUMP_PROGRESS: readonly { id: SceneChapter['id']; label: string; ratio: number }[] = [
-  { id: 'opening', label: 'ምዕራፍ 01', ratio: 0 },
-  { id: 'chair', label: 'ምዕራፍ 02', ratio: 37 / (TOTAL_FRAMES - 1) },
-  { id: 'style', label: 'ምዕራፍ 03', ratio: 85 / (TOTAL_FRAMES - 1) },
-  { id: 'reveal', label: 'ምዕራፍ 04', ratio: 165 / (TOTAL_FRAMES - 1) },
-];
-
-const LEFT_NAV = [
+const NAV_LINKS = [
   { label: 'ትዕይንት', href: '#showcase' },
   { label: 'ስታይሎች', href: '#styles' },
-] as const;
-
-const RIGHT_NAV = [
   { label: 'ቀጠሮ', href: '#booking' },
   { label: 'አድራሻ', href: '#contact' },
 ] as const;
 
+const RULER_ANCHORS = [0, 0.25, 0.5, 0.75, 1] as const;
+
+type FrameDrawable = ImageBitmap | HTMLImageElement;
+
+interface CachedFrame {
+  source: FrameDrawable;
+  width: number;
+  height: number;
+  isBitmap: boolean;
+}
+
+function closeCachedFrame(entry: CachedFrame) {
+  if (entry.isBitmap && 'close' in entry.source) {
+    try {
+      entry.source.close();
+    } catch {
+      // Safe guard if already closed
+    }
+  }
+}
+
+function findNearestCached(
+  targetIndex: number,
+  cache: Map<number, CachedFrame>
+): { index: number; entry: CachedFrame } | null {
+  const direct = cache.get(targetIndex);
+  if (direct) return { index: targetIndex, entry: direct };
+
+  for (let offset = 1; offset < TOTAL_FRAMES; offset += 1) {
+    const prev = targetIndex - offset;
+    if (prev >= 0) {
+      const entry = cache.get(prev);
+      if (entry) return { index: prev, entry };
+    }
+    const next = targetIndex + offset;
+    if (next < TOTAL_FRAMES) {
+      const entry = cache.get(next);
+      if (entry) return { index: next, entry };
+    }
+  }
+  return null;
+}
+
 interface BarbershopScrollStageProps {
   onLearnMoreStyle: (style: BarbershopStyle) => void;
+  children: ReactNode;
 }
 
 export default function BarbershopScrollStage({
   onLearnMoreStyle,
+  children,
 }: BarbershopScrollStageProps) {
-  const sectionRef = useRef<HTMLElement | null>(null);
-  const stageRef = useRef<HTMLDivElement | null>(null);
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const headerRef = useRef<HTMLElement | null>(null);
+  const rulerRef = useRef<HTMLElement | null>(null);
   const rulerMarkerRef = useRef<HTMLDivElement | null>(null);
-  const progressBarRef = useRef<HTMLDivElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const sheetRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const scrollCueRef = useRef<HTMLDivElement | null>(null);
+  const scrollCueMouseRef = useRef<HTMLDivElement | null>(null);
+  const scrollCueDotRef = useRef<HTMLSpanElement | null>(null);
+  const loaderBarRef = useRef<HTMLDivElement | null>(null);
+  const floatingCardRefs = useRef<(HTMLDivElement | null)[]>([]);
 
-  const framesRef = useRef<(HTMLImageElement | null)[]>(
-    Array.from({ length: TOTAL_FRAMES }, () => null)
-  );
-  const targetIndexRef = useRef<number>(0);
-  const drawnIndexRef = useRef<number>(-1);
-  const drawnIsLightRef = useRef<boolean>(true);
+  const cacheRef = useRef<Map<number, CachedFrame>>(new Map());
+  const inFlightDecodeRef = useRef<Set<number>>(new Set());
+  const warmedRef = useRef<Set<number>>(new Set());
+  const failedRef = useRef<Set<number>>(new Set());
+  const abortControllersRef = useRef<Map<number, AbortController>>(new Map());
+
+  const targetProgressRef = useRef<number>(0);
+  const easedProgressRef = useRef<number>(0);
   const isMobileRef = useRef<boolean>(false);
-  const loadGenerationRef = useRef<number>(0);
+  const sheetCoveredRef = useRef<boolean>(false);
+  const sheetEnteredRef = useRef<boolean>(false);
+  const lastDrawKeyRef = useRef<string>('');
+  const lastDomStateKeyRef = useRef<string>('');
+  const lastPrefetchCenterRef = useRef<number>(-999);
+  const loadGenRef = useRef<number>(0);
   const rafRef = useRef<number | null>(null);
+  const lastRafTimeRef = useRef<number>(0);
+  const stepAnimationRef = useRef<((now: number) => void) | null>(null);
 
-  const [activeChapter, setActiveChapter] = useState<SceneChapter>(
-    SCENE_CHAPTERS[0]
-  );
-  const [activeFloatingStyleIdx, setActiveFloatingStyleIdx] =
-    useState<number>(-1);
-  const [showScrollCue, setShowScrollCue] = useState<boolean>(true);
-  const [pastShowcase, setPastShowcase] = useState<boolean>(false);
+  // Non-scroll UI state only (never updated during scroll)
   const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
-
-  // Elegant intro loader with filling line
-  const [loaderProgress, setLoaderProgress] = useState<number>(0);
   const [loaderDone, setLoaderDone] = useState<boolean>(false);
 
-  // Header & ruler adapt to light sections below or white-background frames
-  const isLightChrome = pastShowcase || activeChapter.isLight;
-  const isLightStage = activeChapter.isLight;
-  const activeFloatingStyle =
-    activeFloatingStyleIdx >= 0
-      ? BARBERSHOP_STYLES[activeFloatingStyleIdx]
-      : null;
+  const getDpr = useCallback(() => {
+    const cap = isMobileRef.current ? 1.5 : 2;
+    return Math.min(window.devicePixelRatio || 1, cap);
+  }, []);
 
-  const drawFrame = useCallback((targetIndex: number) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d', { alpha: false });
-    if (!ctx) return;
+  const evictDistantFrames = useCallback((centerIndex: number) => {
+    const cache = cacheRef.current;
+    if (cache.size <= MAX_DECODED_BITMAPS) return;
 
-    const canvasW = canvas.width;
-    const canvasH = canvas.height;
-    if (canvasW === 0 || canvasH === 0) return;
+    const candidates: Array<{ idx: number; dist: number }> = [];
+    for (const idx of cache.keys()) {
+      if (idx === 0 || idx === TOTAL_FRAMES - 1) continue;
+      candidates.push({ idx, dist: Math.abs(idx - centerIndex) });
+    }
 
-    const targetFrame = targetIndex + 1;
-    const lightBg = isLightFrame(targetFrame);
+    candidates.sort((a, b) => b.dist - a.dist);
+    const toRemove = cache.size - MAX_DECODED_BITMAPS;
 
-    ctx.fillStyle = lightBg ? '#ffffff' : '#0a0a0a';
-    ctx.fillRect(0, 0, canvasW, canvasH);
+    for (let i = 0; i < toRemove && i < candidates.length; i += 1) {
+      const victim = candidates[i].idx;
+      const entry = cache.get(victim);
+      if (entry) {
+        closeCachedFrame(entry);
+        cache.delete(victim);
+      }
+    }
+  }, []);
 
-    const nearestIndex = findNearestLoadedFrameIndex(
-      targetIndex,
-      framesRef.current
-    );
+  const drawDrawable = useCallback(
+    (
+      ctx: CanvasRenderingContext2D,
+      entry: CachedFrame,
+      canvasW: number,
+      canvasH: number,
+      dpr: number
+    ) => {
+      if (entry.width <= 0 || entry.height <= 0) return;
 
-    if (nearestIndex >= 0) {
-      const img = framesRef.current[nearestIndex];
-      if (img && img.naturalWidth > 0 && img.naturalHeight > 0) {
+      if (isMobileRef.current) {
+        // Phones (<760px): full frame cleanly below the 64px nav
+        const navOffset = Math.round(MOBILE_NAV_HEIGHT_PX * dpr);
+        const availH = Math.max(1, canvasH - navOffset);
+        const scale = Math.min(canvasW / entry.width, availH / entry.height);
+        const drawW = entry.width * scale;
+        const drawH = entry.height * scale;
+        const dx = (canvasW - drawW) / 2;
+        const dy = navOffset;
+        ctx.drawImage(entry.source, dx, dy, drawW, drawH);
+      } else {
+        // Desktop (>=760px): cover anchored to top (dy = 0) so heads never cut off
+        const scale = Math.max(canvasW / entry.width, canvasH / entry.height);
+        const drawW = entry.width * scale;
+        const drawH = entry.height * scale;
+        const dx = (canvasW - drawW) / 2;
+        const dy = 0;
+        ctx.drawImage(entry.source, dx, dy, drawW, drawH);
+      }
+    },
+    []
+  );
+
+  const renderCanvas = useCallback(
+    (progress: number, force = false) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const ctx = canvas.getContext('2d', { alpha: false });
+      if (!ctx) return;
+
+      const canvasW = canvas.width;
+      const canvasH = canvas.height;
+      if (canvasW === 0 || canvasH === 0) return;
+
+      const frameFloat = progress * (TOTAL_FRAMES - 1);
+      const baseIdx = Math.floor(frameFloat);
+      const nextIdx = Math.min(TOTAL_FRAMES - 1, baseIdx + 1);
+      const blend = frameFloat - baseIdx;
+      const targetFrame = Math.round(frameFloat) + 1;
+      const lightBg = isLightFrame(targetFrame);
+
+      const cache = cacheRef.current;
+      const primary = findNearestCached(baseIdx, cache);
+      const secondary =
+        nextIdx !== baseIdx && blend > 0.02 ? cache.get(nextIdx) ?? null : null;
+      const useCrossFade =
+        primary !== null &&
+        secondary !== null &&
+        primary.index !== nextIdx &&
+        blend > 0.02 &&
+        blend < 0.98;
+
+      const drawKey = `${primary ? primary.index : -1}|${useCrossFade ? nextIdx : -1}|${useCrossFade ? Math.round(blend * 20) : 0}|${lightBg ? 1 : 0}|${canvasW}x${canvasH}|${isMobileRef.current ? 1 : 0}`;
+      if (!force && drawKey === lastDrawKeyRef.current) return;
+      lastDrawKeyRef.current = drawKey;
+
+      ctx.globalAlpha = 1;
+      ctx.fillStyle = lightBg ? '#FFFFFF' : '#0A0A0A';
+      ctx.fillRect(0, 0, canvasW, canvasH);
+
+      if (primary) {
+        const dpr = getDpr();
         ctx.imageSmoothingEnabled = true;
         ctx.imageSmoothingQuality = 'high';
 
-        if (isMobileRef.current) {
-          // Phones (<760px): full width anchored at the top edge
-          const drawW = canvasW;
-          const drawH = canvasW * (img.naturalHeight / img.naturalWidth);
-          ctx.drawImage(img, 0, 0, drawW, drawH);
-        } else {
-          // Desktop (>=760px): cover the entire stage centered
-          const scale = Math.max(
-            canvasW / img.naturalWidth,
-            canvasH / img.naturalHeight
-          );
-          const drawW = img.naturalWidth * scale;
-          const drawH = img.naturalHeight * scale;
-          const dx = (canvasW - drawW) / 2;
-          const dy = (canvasH - drawH) / 2;
-          ctx.drawImage(img, dx, dy, drawW, drawH);
+        drawDrawable(ctx, primary.entry, canvasW, canvasH, dpr);
+
+        if (useCrossFade && secondary) {
+          ctx.globalAlpha = blend;
+          drawDrawable(ctx, secondary, canvasW, canvasH, dpr);
+          ctx.globalAlpha = 1;
         }
       }
-      drawnIndexRef.current = nearestIndex;
-    } else {
-      drawnIndexRef.current = -1;
+    },
+    [drawDrawable, getDpr]
+  );
+
+  // Direct DOM mutations only — zero React state updates during scroll!
+  const updateDomFromProgress = useCallback((progress: number) => {
+    if (rulerMarkerRef.current) {
+      rulerMarkerRef.current.style.transform = `translate3d(0, ${progress * RULER_HEIGHT_PX}px, 0)`;
     }
 
-    drawnIsLightRef.current = lightBg;
+    const frame = Math.round(progress * (TOTAL_FRAMES - 1)) + 1;
+    const isLight = isLightFrame(frame);
+    const sheetEntered = sheetEnteredRef.current;
+    const styleIdx = sheetEntered ? -1 : getActiveFloatingStyleIndex(progress);
+    const showCue = !sheetEntered && frame <= 8 && styleIdx < 0;
+
+    const stateKey = `${isLight ? 1 : 0}|${sheetEntered ? 1 : 0}|${styleIdx}|${showCue ? 1 : 0}`;
+    if (stateKey === lastDomStateKeyRef.current) return;
+    lastDomStateKeyRef.current = stateKey;
+
+    if (stageRef.current) {
+      stageRef.current.style.backgroundColor = isLight ? '#ffffff' : '#0a0a0a';
+    }
+
+    if (headerRef.current) {
+      headerRef.current.dataset.theme = sheetEntered
+        ? 'sheet'
+        : isLight
+          ? 'light'
+          : 'dark';
+    }
+
+    if (rulerRef.current) {
+      rulerRef.current.dataset.theme = isLight ? 'light' : 'dark';
+      rulerRef.current.style.opacity = sheetEntered ? '0' : '1';
+      rulerRef.current.style.pointerEvents = sheetEntered ? 'none' : 'auto';
+    }
+
+    if (scrollCueRef.current) {
+      scrollCueRef.current.style.opacity = showCue ? '1' : '0';
+      scrollCueRef.current.style.transform = showCue
+        ? 'translate3d(0, 0, 0)'
+        : 'translate3d(0, 8px, 0)';
+      scrollCueRef.current.style.color = isLight
+        ? 'rgba(23, 17, 13, 0.82)'
+        : 'rgba(241, 238, 232, 0.85)';
+    }
+
+    if (scrollCueMouseRef.current) {
+      scrollCueMouseRef.current.style.borderColor = isLight
+        ? 'rgba(23, 17, 13, 0.6)'
+        : 'rgba(241, 238, 232, 0.72)';
+    }
+
+    if (scrollCueDotRef.current) {
+      scrollCueDotRef.current.style.backgroundColor = isLight
+        ? '#17110D'
+        : '#F1EEE8';
+    }
+
+    // Toggle all 6 pre-mounted floating style cards via transform & opacity only
+    for (let i = 0; i < BARBERSHOP_STYLES.length; i += 1) {
+      const cardEl = floatingCardRefs.current[i];
+      if (!cardEl) continue;
+
+      const isActive = i === styleIdx;
+      const side = BARBERSHOP_STYLES[i].side;
+      cardEl.style.opacity = isActive ? '1' : '0';
+      cardEl.style.pointerEvents = isActive ? 'auto' : 'none';
+      cardEl.setAttribute('aria-hidden', isActive ? 'false' : 'true');
+
+      if (isMobileRef.current) {
+        cardEl.style.transform = isActive
+          ? 'translate3d(0, 0, 0)'
+          : 'translate3d(0, 18px, 0)';
+      } else {
+        const shiftX = side === 'right' ? '18px' : '-18px';
+        cardEl.style.transform = isActive
+          ? 'translate3d(0, -50%, 0)'
+          : `translate3d(${shiftX}, -50%, 0)`;
+      }
+    }
+  }, []);
+
+  const decodeFrame = useCallback(
+    async (
+      index: number,
+      mobile: boolean,
+      generation: number
+    ): Promise<boolean> => {
+      if (
+        loadGenRef.current !== generation ||
+        cacheRef.current.has(index) ||
+        inFlightDecodeRef.current.has(index) ||
+        failedRef.current.has(index)
+      ) {
+        return false;
+      }
+
+      const url = getFrameUrl(index + 1, mobile);
+      inFlightDecodeRef.current.add(index);
+      const controller = new AbortController();
+      abortControllersRef.current.set(index, controller);
+
+      try {
+        let cached: CachedFrame | null = null;
+
+        if (typeof createImageBitmap === 'function') {
+          const response = await fetch(url, {
+            mode: 'cors',
+            signal: controller.signal,
+            cache: 'force-cache',
+          });
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const blob = await response.blob();
+          warmedRef.current.add(index);
+
+          const bitmap = await createImageBitmap(blob);
+          if (loadGenRef.current !== generation) {
+            bitmap.close();
+            return false;
+          }
+
+          cached = {
+            source: bitmap,
+            width: bitmap.width,
+            height: bitmap.height,
+            isBitmap: true,
+          };
+        } else {
+          const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+            const el = new Image();
+            el.crossOrigin = 'anonymous';
+            el.decoding = 'async';
+            el.onload = () => resolve(el);
+            el.onerror = () => reject(new Error('Image load failed'));
+            el.src = url;
+          });
+
+          if (loadGenRef.current !== generation) return false;
+          warmedRef.current.add(index);
+
+          cached = {
+            source: img,
+            width: img.naturalWidth,
+            height: img.naturalHeight,
+            isBitmap: false,
+          };
+        }
+
+        if (cached && cached.width > 0) {
+          cacheRef.current.set(index, cached);
+          const centerIndex = Math.round(
+            easedProgressRef.current * (TOTAL_FRAMES - 1)
+          );
+          evictDistantFrames(centerIndex);
+
+          if (!sheetCoveredRef.current) {
+            renderCanvas(easedProgressRef.current);
+          }
+          return true;
+        }
+        return false;
+      } catch (err) {
+        if ((err as { name?: string })?.name !== 'AbortError') {
+          failedRef.current.add(index);
+        }
+        return false;
+      } finally {
+        inFlightDecodeRef.current.delete(index);
+        abortControllersRef.current.delete(index);
+      }
+    },
+    [evictDistantFrames, renderCanvas]
+  );
+
+  // Warm all 180 frames early into browser immutable HTTP cache without decoding them all into RAM
+  const startEarlyHttpWarm = useCallback(
+    (mobile: boolean, generation: number) => {
+      const queue: number[] = [];
+      for (let i = 0; i < TOTAL_FRAMES; i += 6) queue.push(i);
+      for (let i = 0; i < TOTAL_FRAMES; i += 1) {
+        if (i % 6 !== 0) queue.push(i);
+      }
+
+      const concurrency = mobile
+        ? WARM_CONCURRENCY_MOBILE
+        : WARM_CONCURRENCY_DESKTOP;
+      let cursor = 0;
+      let active = 0;
+
+      const pump = () => {
+        if (loadGenRef.current !== generation) return;
+        while (active < concurrency && cursor < queue.length) {
+          const idx = queue[cursor];
+          cursor += 1;
+
+          if (
+            warmedRef.current.has(idx) ||
+            cacheRef.current.has(idx) ||
+            failedRef.current.has(idx)
+          ) {
+            continue;
+          }
+
+          active += 1;
+          const url = getFrameUrl(idx + 1, mobile);
+          void fetch(url, { mode: 'cors', cache: 'force-cache' })
+            .then((res) => {
+              if (res.ok) {
+                warmedRef.current.add(idx);
+                return res.arrayBuffer();
+              }
+              return undefined;
+            })
+            .catch(() => {
+              // Silent background prefetch failure
+            })
+            .finally(() => {
+              active -= 1;
+              if (loadGenRef.current === generation) {
+                pump();
+              }
+            });
+        }
+      };
+
+      pump();
+    },
+    []
+  );
+
+  const scheduleWindowDecode = useCallback(
+    (centerIndex: number, reportLoader = false) => {
+      if (sheetCoveredRef.current) return;
+
+      const generation = loadGenRef.current;
+      const mobile = isMobileRef.current;
+      const concurrency = mobile
+        ? DECODE_CONCURRENCY_MOBILE
+        : DECODE_CONCURRENCY_DESKTOP;
+
+      const queue: number[] = [];
+      const seen = new Set<number>();
+
+      const push = (idx: number) => {
+        if (
+          idx >= 0 &&
+          idx < TOTAL_FRAMES &&
+          !seen.has(idx) &&
+          !cacheRef.current.has(idx) &&
+          !failedRef.current.has(idx)
+        ) {
+          seen.add(idx);
+          queue.push(idx);
+        }
+      };
+
+      push(centerIndex);
+      push(0);
+      push(TOTAL_FRAMES - 1);
+
+      for (let d = 1; d <= BITMAP_WINDOW_RADIUS; d += 1) {
+        if ((centerIndex + d) % 3 === 0) push(centerIndex + d);
+        if ((centerIndex - d) % 3 === 0) push(centerIndex - d);
+      }
+
+      for (let d = 1; d <= BITMAP_WINDOW_RADIUS; d += 1) {
+        push(centerIndex + d);
+        push(centerIndex - d);
+      }
+
+      if (queue.length === 0) {
+        if (reportLoader && loaderBarRef.current) {
+          loaderBarRef.current.style.transform = 'scaleX(1)';
+        }
+        return;
+      }
+
+      let cursor = 0;
+      let active = 0;
+      let done = 0;
+      const loaderTarget = Math.min(queue.length, 6);
+      let loaderFinished = false;
+
+      const pump = () => {
+        if (loadGenRef.current !== generation || sheetCoveredRef.current) {
+          return;
+        }
+        while (active < concurrency && cursor < queue.length) {
+          const idx = queue[cursor];
+          cursor += 1;
+          active += 1;
+
+          void decodeFrame(idx, mobile, generation).finally(() => {
+            active -= 1;
+            done += 1;
+
+            if (reportLoader && loadGenRef.current === generation) {
+              const ratio = Math.min(1, done / loaderTarget);
+              if (loaderBarRef.current) {
+                loaderBarRef.current.style.transform = `scaleX(${Math.max(0.14, ratio)})`;
+              }
+              if (!loaderFinished && ratio >= 0.5) {
+                loaderFinished = true;
+                window.setTimeout(() => {
+                  if (loaderBarRef.current) {
+                    loaderBarRef.current.style.transform = 'scaleX(1)';
+                  }
+                  setLoaderDone(true);
+                }, 180);
+              }
+            }
+
+            if (loadGenRef.current === generation && !sheetCoveredRef.current) {
+              pump();
+            }
+          });
+        }
+      };
+
+      pump();
+    },
+    [decodeFrame]
+  );
+
+  const resetCacheForBreakpoint = useCallback((mobile: boolean) => {
+    loadGenRef.current += 1;
+
+    for (const controller of abortControllersRef.current.values()) {
+      controller.abort();
+    }
+    abortControllersRef.current.clear();
+    inFlightDecodeRef.current.clear();
+    warmedRef.current.clear();
+    failedRef.current.clear();
+
+    for (const entry of cacheRef.current.values()) {
+      closeCachedFrame(entry);
+    }
+    cacheRef.current.clear();
+
+    isMobileRef.current = mobile;
+    lastDrawKeyRef.current = '';
+    lastDomStateKeyRef.current = '';
+    lastPrefetchCenterRef.current = -999;
   }, []);
 
   const resizeCanvas = useCallback(() => {
@@ -155,314 +595,265 @@ export default function BarbershopScrollStage({
     if (!stage || !canvas) return;
 
     const rect = stage.getBoundingClientRect();
-    const dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
+    const dpr = getDpr();
     const nextW = Math.max(1, Math.round(rect.width * dpr));
     const nextH = Math.max(1, Math.round(rect.height * dpr));
 
     if (canvas.width !== nextW || canvas.height !== nextH) {
       canvas.width = nextW;
       canvas.height = nextH;
+      lastDrawKeyRef.current = '';
     }
+  }, [getDpr]);
 
-    drawFrame(targetIndexRef.current);
-  }, [drawFrame]);
+  const stepAnimation = useCallback(
+    (now: number) => {
+      rafRef.current = null;
 
-  const startProgressiveLoad = useCallback(
-    (mobile: boolean, reportLoader: boolean) => {
-      const generation = loadGenerationRef.current + 1;
-      loadGenerationRef.current = generation;
+      if (sheetCoveredRef.current) {
+        lastRafTimeRef.current = 0;
+        return;
+      }
 
-      framesRef.current = Array.from({ length: TOTAL_FRAMES }, () => null);
-      drawnIndexRef.current = -1;
-      isMobileRef.current = mobile;
-      drawFrame(targetIndexRef.current);
+      const prevTime = lastRafTimeRef.current || now - 16.67;
+      const dt = Math.min(0.05, Math.max(0.001, (now - prevTime) / 1000));
+      lastRafTimeRef.current = now;
 
-      const { priority, remainder } = buildFrameLoadOrder();
-      let loadedPriorityCount = 0;
+      const target = targetProgressRef.current;
+      const current = easedProgressRef.current;
+      const diff = target - current;
 
-      const loadSingleFrame = (
-        frameNumber: number,
-        isPriority: boolean
-      ): Promise<void> =>
-        new Promise((resolve) => {
-          if (loadGenerationRef.current !== generation) {
-            resolve();
-            return;
-          }
+      let next = current;
+      if (Math.abs(diff) < 0.00025) {
+        next = target;
+      } else {
+        const alpha = 1 - Math.exp(-dt * 14);
+        next = current + diff * alpha;
+      }
 
-          const img = new Image();
-          img.decoding = 'async';
-          const index = frameNumber - 1;
+      easedProgressRef.current = next;
+      renderCanvas(next);
+      updateDomFromProgress(next);
 
-          const finish = () => {
-            if (isPriority && reportLoader && loadGenerationRef.current === generation) {
-              loadedPriorityCount += 1;
-              setLoaderProgress(
-                Math.min(1, loadedPriorityCount / Math.max(1, priority.length))
-              );
-            }
-            resolve();
-          };
+      const centerIndex = Math.round(next * (TOTAL_FRAMES - 1));
+      if (Math.abs(centerIndex - lastPrefetchCenterRef.current) >= 2) {
+        lastPrefetchCenterRef.current = centerIndex;
+        scheduleWindowDecode(centerIndex, false);
+      }
 
-          img.onload = () => {
-            if (loadGenerationRef.current !== generation) {
-              resolve();
-              return;
-            }
-            if (img.naturalWidth > 0) {
-              framesRef.current[index] = img;
-
-              const target = targetIndexRef.current;
-              const currentDrawn = drawnIndexRef.current;
-              const shouldRedraw =
-                currentDrawn === -1 ||
-                Math.abs(index - target) < Math.abs(currentDrawn - target);
-
-              if (shouldRedraw) {
-                drawFrame(target);
-              }
-            }
-            finish();
-          };
-
-          img.onerror = finish;
-          img.src = getFrameUrl(frameNumber, mobile);
-        });
-
-      const runBatch = (
-        queue: number[],
-        concurrency: number,
-        isPriority: boolean
-      ): Promise<void> =>
-        new Promise((resolve) => {
-          if (queue.length === 0 || loadGenerationRef.current !== generation) {
-            resolve();
-            return;
-          }
-
-          let cursor = 0;
-          let active = 0;
-
-          const pump = () => {
-            if (loadGenerationRef.current !== generation) {
-              resolve();
-              return;
-            }
-            while (active < concurrency && cursor < queue.length) {
-              const frame = queue[cursor];
-              cursor += 1;
-              active += 1;
-
-              void loadSingleFrame(frame, isPriority).finally(() => {
-                active -= 1;
-                if (loadGenerationRef.current !== generation) {
-                  resolve();
-                  return;
-                }
-                if (cursor >= queue.length && active === 0) {
-                  resolve();
-                } else {
-                  pump();
-                }
-              });
-            }
-          };
-
-          pump();
-        });
-
-      // Load every 6th frame first, then fill in the remaining frames
-      void runBatch(priority, PRIORITY_CONCURRENCY, true).then(() => {
-        if (loadGenerationRef.current !== generation) return;
-        return runBatch(remainder, REMAINDER_CONCURRENCY, false);
-      });
+      if (Math.abs(target - next) >= 0.00025 && stepAnimationRef.current) {
+        rafRef.current = window.requestAnimationFrame(stepAnimationRef.current);
+      } else {
+        lastRafTimeRef.current = 0;
+      }
     },
-    [drawFrame]
+    [renderCanvas, scheduleWindowDecode, updateDomFromProgress]
   );
 
-  const syncScrollFrame = useCallback(() => {
-    const section = sectionRef.current;
-    if (!section) return;
+  useEffect(() => {
+    stepAnimationRef.current = stepAnimation;
+  }, [stepAnimation]);
 
-    const rect = section.getBoundingClientRect();
-    const scrollable = section.offsetHeight - window.innerHeight;
-    const rawProgress = scrollable > 0 ? -rect.top / scrollable : 0;
-    const progress = Math.min(Math.max(rawProgress, 0), 1);
-
-    // Update thin hairline progress & right-edge ruler directly without React re-renders
-    if (progressBarRef.current) {
-      progressBarRef.current.style.transform = `scaleX(${progress})`;
-    }
-    if (rulerMarkerRef.current) {
-      rulerMarkerRef.current.style.transform = `translateY(${progress * RULER_HEIGHT_PX}px)`;
-    }
-
-    const isPast = rect.bottom <= window.innerHeight * 0.14;
-    setPastShowcase((prev) => (prev === isPast ? prev : isPast));
-
-    const nextIndex = Math.round(progress * (TOTAL_FRAMES - 1));
-    const nextFrame = nextIndex + 1;
-    const nextLight = isLightFrame(nextFrame);
-
+  const wakeRaf = useCallback(() => {
     if (
-      nextIndex !== targetIndexRef.current ||
-      nextLight !== drawnIsLightRef.current
+      rafRef.current === null &&
+      !sheetCoveredRef.current &&
+      stepAnimationRef.current
     ) {
-      targetIndexRef.current = nextIndex;
-      drawFrame(nextIndex);
+      rafRef.current = window.requestAnimationFrame(stepAnimationRef.current);
+    }
+  }, []);
+
+  const readScrollState = useCallback(() => {
+    const vh = window.innerHeight || 1;
+    const sheetEl = sheetRef.current;
+    const sheetOffsetTop = sheetEl ? sheetEl.offsetTop : (ACTIVE_SCRUB_VH / 100) * vh + vh;
+    const activeScrubPx = Math.max(1, sheetOffsetTop - vh);
+    const scrollY = window.scrollY;
+    const progress = Math.min(Math.max(scrollY / activeScrubPx, 0), 1);
+
+    targetProgressRef.current = progress;
+
+    const sheetTop = sheetEl ? sheetEl.getBoundingClientRect().top : vh;
+    const covered = sheetTop <= 0;
+    const entered = sheetTop <= vh * 0.92;
+
+    sheetCoveredRef.current = covered;
+    if (sheetEnteredRef.current !== entered) {
+      sheetEnteredRef.current = entered;
+      updateDomFromProgress(easedProgressRef.current);
     }
 
-    const nextChapter = getChapterForFrame(nextFrame);
-    setActiveChapter((prev) =>
-      prev.id === nextChapter.id ? prev : nextChapter
-    );
+    if (covered) {
+      if (rafRef.current !== null) {
+        window.cancelAnimationFrame(rafRef.current);
+        rafRef.current = null;
+        lastRafTimeRef.current = 0;
+      }
+      return;
+    }
 
-    const nextStyleIdx = getActiveFloatingStyleIndex(progress);
-    setActiveFloatingStyleIdx((prev) =>
-      prev === nextStyleIdx ? prev : nextStyleIdx
-    );
-
-    const shouldShowCue = nextFrame <= 8;
-    setShowScrollCue((prev) =>
-      prev === shouldShowCue ? prev : shouldShowCue
-    );
-  }, [drawFrame]);
+    wakeRaf();
+  }, [updateDomFromProgress, wakeRaf]);
 
   useEffect(() => {
     const initialMobile = window.innerWidth < MOBILE_BREAKPOINT;
     isMobileRef.current = initialMobile;
 
+    const safetyLoader = window.setTimeout(() => {
+      setLoaderDone(true);
+    }, 1250);
+
     resizeCanvas();
-    syncScrollFrame();
-    startProgressiveLoad(initialMobile, true);
+    readScrollState();
+    easedProgressRef.current = targetProgressRef.current;
+    const startIdx = Math.round(targetProgressRef.current * (TOTAL_FRAMES - 1));
+    lastPrefetchCenterRef.current = startIdx;
+
+    renderCanvas(easedProgressRef.current, true);
+    updateDomFromProgress(easedProgressRef.current);
+    scheduleWindowDecode(startIdx, true);
+    startEarlyHttpWarm(initialMobile, loadGenRef.current);
 
     const onScroll = () => {
-      if (rafRef.current !== null) return;
-      rafRef.current = window.requestAnimationFrame(() => {
-        rafRef.current = null;
-        syncScrollFrame();
-      });
+      readScrollState();
     };
 
     const onResize = () => {
       const nextMobile = window.innerWidth < MOBILE_BREAKPOINT;
       if (nextMobile !== isMobileRef.current) {
-        startProgressiveLoad(nextMobile, false);
+        resetCacheForBreakpoint(nextMobile);
+        startEarlyHttpWarm(nextMobile, loadGenRef.current);
       }
       resizeCanvas();
-      syncScrollFrame();
+      readScrollState();
+      lastDomStateKeyRef.current = '';
+      renderCanvas(easedProgressRef.current, true);
+      updateDomFromProgress(easedProgressRef.current);
+      const idx = Math.round(easedProgressRef.current * (TOTAL_FRAMES - 1));
+      scheduleWindowDecode(idx, false);
+    };
+
+    const onVisibilityChange = () => {
+      if (document.hidden) {
+        if (rafRef.current !== null) {
+          window.cancelAnimationFrame(rafRef.current);
+          rafRef.current = null;
+          lastRafTimeRef.current = 0;
+        }
+      } else {
+        readScrollState();
+      }
     };
 
     window.addEventListener('scroll', onScroll, { passive: true });
     window.addEventListener('resize', onResize, { passive: true });
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    const cacheAtMount = cacheRef.current;
+    const controllersAtMount = abortControllersRef.current;
 
     return () => {
-      loadGenerationRef.current += 1;
+      window.clearTimeout(safetyLoader);
+      loadGenRef.current += 1;
       if (rafRef.current !== null) {
         window.cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
+      for (const controller of controllersAtMount.values()) {
+        controller.abort();
+      }
+      controllersAtMount.clear();
+      for (const entry of cacheAtMount.values()) {
+        closeCachedFrame(entry);
+      }
+      cacheAtMount.clear();
+
       window.removeEventListener('scroll', onScroll);
       window.removeEventListener('resize', onResize);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
-  }, [resizeCanvas, startProgressiveLoad, syncScrollFrame]);
-
-  // Finish loader gracefully once priority frames finish or after a short ceiling
-  useEffect(() => {
-    if (loaderDone) return;
-
-    if (loaderProgress >= 0.4) {
-      const readyTimer = window.setTimeout(() => {
-        setLoaderProgress(1);
-        setLoaderDone(true);
-      }, 280);
-      return () => window.clearTimeout(readyTimer);
-    }
-
-    const safetyTimer = window.setTimeout(() => {
-      setLoaderProgress(1);
-      setLoaderDone(true);
-    }, 1500);
-    return () => window.clearTimeout(safetyTimer);
-  }, [loaderProgress, loaderDone]);
-
-  useEffect(() => {
-    document.documentElement.style.backgroundColor = isLightChrome
-      ? '#ffffff'
-      : '#0a0a0a';
-  }, [isLightChrome]);
+  }, [
+    readScrollState,
+    renderCanvas,
+    resetCacheForBreakpoint,
+    resizeCanvas,
+    scheduleWindowDecode,
+    startEarlyHttpWarm,
+    updateDomFromProgress,
+  ]);
 
   const handleNavJump = (href: string) => {
     setMobileMenuOpen(false);
     const id = href.replace('#', '');
-    const el = document.getElementById(id);
-    if (el) {
-      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (id === 'showcase') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+      return;
+    }
+    const target = document.getElementById(id);
+    if (target) {
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
     }
   };
 
-  const handleJumpToProgress = (ratio: number) => {
-    const section = sectionRef.current;
-    if (!section) return;
-    const scrollable = section.offsetHeight - window.innerHeight;
-    const top = section.offsetTop + scrollable * ratio;
-    window.scrollTo({ top, behavior: 'smooth' });
+  const handleJumpToRatio = (ratio: number) => {
+    const vh = window.innerHeight || 1;
+    const sheetOffsetTop = sheetRef.current
+      ? sheetRef.current.offsetTop
+      : (ACTIVE_SCRUB_VH / 100) * vh + vh;
+    const activeScrubPx = Math.max(1, sheetOffsetTop - vh);
+    window.scrollTo({ top: activeScrubPx * ratio, behavior: 'smooth' });
   };
 
   return (
-    <>
-      {/* Minimal intro loader with a filling hairline progress line */}
+    <div id="showcase" className="relative w-full">
+      {/* Intro loader with filling gold hairline */}
       <AnimatePresence>
         {!loaderDone ? (
           <motion.div
             key="shema-loader"
             initial={{ opacity: 1 }}
             exit={{ opacity: 0 }}
-            transition={{ duration: 0.6, ease: CLIPPED_REVEAL_EASE }}
+            transition={{ duration: 0.45, ease: CLIPPED_REVEAL_EASE }}
             aria-label="በመጫን ላይ"
-            className="fixed inset-0 z-[80] flex flex-col items-center justify-center bg-white px-6 text-[#111110]"
+            className="fixed inset-0 z-[80] flex flex-col items-center justify-center bg-[#070707] px-6 text-[#F1EEE8]"
           >
-            <motion.p
-              initial={{ opacity: 0, y: 14 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.6, ease: CLIPPED_REVEAL_EASE }}
-              className="font-serif text-3xl font-bold tracking-[0.04em] sm:text-4xl"
-            >
+            <p className="text-3xl font-black tracking-[-0.02em] sm:text-4xl">
               ሸማ ባርበር
-            </motion.p>
-
-            <div className="mt-8 h-[2px] w-48 overflow-hidden bg-[#111110]/12 sm:w-64">
-              <motion.div
-                initial={{ scaleX: 0 }}
-                animate={{ scaleX: Math.max(loaderProgress, 0.12) }}
-                transition={{ duration: 0.35, ease: 'easeOut' }}
-                className="h-full w-full origin-left bg-[#111110]"
+            </p>
+            <div className="mt-7 h-[2px] w-48 overflow-hidden bg-[#F1EEE8]/15 sm:w-64">
+              <div
+                ref={loaderBarRef}
+                className="h-full w-full origin-left scale-x-[0.14] bg-[#C8994A] transition-transform duration-200 ease-out"
               />
             </div>
           </motion.div>
         ) : null}
       </AnimatePresence>
 
-      {/* Fixed top header: centered serif wordmark with 2 nav links on each side */}
-      <motion.header
-        initial={{ opacity: 0, y: -12 }}
-        animate={loaderDone ? { opacity: 1, y: 0 } : { opacity: 0, y: -12 }}
-        transition={{ duration: 0.65, delay: 0.1, ease: CLIPPED_REVEAL_EASE }}
-        className={`fixed inset-x-0 top-0 z-50 transition-all duration-500 ${
-          pastShowcase
-            ? 'border-b border-[#111110]/8 bg-white/92 text-[#111110] backdrop-blur-md'
-            : isLightChrome
-              ? 'bg-transparent text-[#111110]'
-              : 'bg-gradient-to-b from-[#0a0a0a]/65 via-[#0a0a0a]/25 to-transparent text-[#f7f5f0]'
-        }`}
+      {/* Fixed Header updated purely via data-theme DOM attribute (zero scroll re-renders) */}
+      <header
+        ref={headerRef}
+        data-theme="light"
+        className="shema-header fixed inset-x-0 top-0 z-50"
       >
-        <div className="mx-auto grid h-16 max-w-[1440px] grid-cols-[1fr_auto_1fr] items-center gap-4 px-5 sm:h-20 sm:gap-8 sm:px-10 lg:px-14">
-          {/* Left 2 nav links (desktop) */}
+        <div className="mx-auto flex h-16 max-w-[1440px] items-center justify-between px-5 sm:px-8 lg:h-[72px] lg:px-10">
+          <a
+            href="#showcase"
+            onClick={(event) => {
+              event.preventDefault();
+              handleNavJump('#showcase');
+            }}
+            className="whitespace-nowrap shrink-0 text-xl font-black tracking-[-0.015em] transition-opacity hover:opacity-80 sm:text-2xl"
+          >
+            ሸማ ባርበር
+          </a>
+
           <nav
-            aria-label="ዋና ማውጫ ግራ"
+            aria-label="ዋና ማውጫ"
             className="hidden items-center gap-8 md:flex"
           >
-            {LEFT_NAV.map((link) => (
+            {NAV_LINKS.map((link) => (
               <a
                 key={link.href}
                 href={link.href}
@@ -470,78 +861,41 @@ export default function BarbershopScrollStage({
                   event.preventDefault();
                   handleNavJump(link.href);
                 }}
-                className="whitespace-nowrap shrink-0 text-sm font-medium underline-offset-4 transition-opacity hover:opacity-70 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-current"
+                className="whitespace-nowrap shrink-0 text-sm font-bold underline-offset-4 transition-colors hover:text-[#C8994A] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C8994A]"
               >
                 {link.label}
               </a>
             ))}
           </nav>
 
-          {/* Mobile left spacer to keep centered serif wordmark balanced */}
-          <div className="md:hidden" aria-hidden="true" />
-
-          {/* Centered elegant serif wordmark */}
-          <a
-            href="#showcase"
-            onClick={(event) => {
-              event.preventDefault();
-              handleNavJump('#showcase');
-            }}
-            className="whitespace-nowrap shrink-0 font-serif text-xl font-bold tracking-[0.04em] transition-opacity hover:opacity-80 sm:text-2xl"
+          <button
+            type="button"
+            onClick={() => setMobileMenuOpen((prev) => !prev)}
+            aria-expanded={mobileMenuOpen}
+            aria-label={mobileMenuOpen ? 'ዝርዝሩን ዝጋ' : 'ዝርዝሩን ክፈት'}
+            className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full transition-opacity hover:opacity-80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#C8994A] md:hidden"
           >
-            ሸማ ባርበር
-          </a>
-
-          {/* Right 2 nav links (desktop) + mobile menu toggle */}
-          <div className="flex items-center justify-end">
-            <nav
-              aria-label="ዋና ማውጫ ቀኝ"
-              className="hidden items-center gap-8 md:flex"
-            >
-              {RIGHT_NAV.map((link) => (
-                <a
-                  key={link.href}
-                  href={link.href}
-                  onClick={(event) => {
-                    event.preventDefault();
-                    handleNavJump(link.href);
-                  }}
-                  className="whitespace-nowrap shrink-0 text-sm font-medium underline-offset-4 transition-opacity hover:opacity-70 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-current"
-                >
-                  {link.label}
-                </a>
-              ))}
-            </nav>
-
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen((prev) => !prev)}
-              aria-expanded={mobileMenuOpen}
-              aria-label={mobileMenuOpen ? 'ዝርዝሩን ዝጋ' : 'ዝርዝሩን ክፈት'}
-              className="flex h-10 w-10 cursor-pointer items-center justify-center rounded-full transition-opacity hover:opacity-75 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-current md:hidden"
-            >
-              {mobileMenuOpen ? (
-                <X className="h-5 w-5" strokeWidth={1.8} />
-              ) : (
-                <Menu className="h-5 w-5" strokeWidth={1.8} />
-              )}
-            </button>
-          </div>
+            {mobileMenuOpen ? (
+              <X className="h-5 w-5" strokeWidth={2.2} />
+            ) : (
+              <Menu className="h-5 w-5" strokeWidth={2.2} />
+            )}
+          </button>
         </div>
 
-        {/* Mobile navigation drawer */}
+        {/* Mobile hamburger drawer */}
         <AnimatePresence>
           {mobileMenuOpen ? (
             <motion.nav
-              initial={{ opacity: 0, y: -10 }}
+              initial={{ opacity: 0, y: -8 }}
               animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -10 }}
-              transition={{ duration: 0.22, ease: CLIPPED_REVEAL_EASE }}
+              exit={{ opacity: 0, y: -8 }}
+              transition={{ duration: 0.2, ease: CLIPPED_REVEAL_EASE }}
               aria-label="የስልክ ማውጫ"
-              className="border-t border-[#111110]/10 bg-white px-6 py-5 text-[#111110] shadow-[0_24px_48px_-16px_rgba(0,0,0,0.18)] md:hidden"
+              className="border-t border-[#C8994A]/25 bg-[#070707] px-6 py-5 text-[#F1EEE8] md:hidden"
             >
               <div className="flex flex-col gap-4">
-                {[...LEFT_NAV, ...RIGHT_NAV].map((link) => (
+                {NAV_LINKS.map((link) => (
                   <a
                     key={link.href}
                     href={link.href}
@@ -549,7 +903,7 @@ export default function BarbershopScrollStage({
                       event.preventDefault();
                       handleNavJump(link.href);
                     }}
-                    className="py-1 text-base font-semibold text-[#111110]"
+                    className="py-1 text-base font-bold text-[#F1EEE8] transition-colors hover:text-[#C8994A]"
                   >
                     {link.label}
                   </a>
@@ -558,246 +912,128 @@ export default function BarbershopScrollStage({
             </motion.nav>
           ) : null}
         </AnimatePresence>
-      </motion.header>
+      </header>
 
-      {/* Right-edge architectural progress ruler */}
+      {/* Right-edge progress ruler updated directly via refs */}
       <aside
+        ref={rulerRef}
+        data-theme="light"
         aria-label="የገጽ እድገት መለኪያ"
-        className={`fixed right-4 top-1/2 z-40 hidden -translate-y-1/2 flex-col items-end transition-colors duration-500 sm:flex lg:right-7 ${
-          isLightChrome ? 'text-[#111110]' : 'text-[#f7f5f0]'
-        }`}
+        className="shema-ruler fixed right-2.5 top-1/2 z-40 hidden -translate-y-1/2 flex-col items-end transition-opacity duration-200 md:flex lg:right-3.5"
       >
         <div
           className="relative flex flex-col justify-between"
           style={{ height: `${RULER_HEIGHT_PX}px` }}
         >
           {Array.from({ length: RULER_TICKS }).map((_, idx) => {
-            const isMajor = idx % 6 === 0;
+            const isMajor = idx % 5 === 0;
             return (
               <span
                 key={idx}
                 aria-hidden="true"
-                className={`block h-px self-end transition-colors duration-500 ${
+                className={`block h-px self-end ${
                   isMajor
-                    ? isLightChrome
-                      ? 'w-4 bg-[#111110]/55'
-                      : 'w-4 bg-[#f7f5f0]/65'
-                    : isLightChrome
-                      ? 'w-2 bg-[#111110]/22'
-                      : 'w-2 bg-[#f7f5f0]/28'
+                    ? 'shema-tick-major w-3.5'
+                    : 'shema-tick-minor w-1.5'
                 }`}
               />
             );
           })}
 
-          {/* Clickable chapter anchors along the ruler */}
-          {CHAPTER_JUMP_PROGRESS.map((chapter) => (
+          {RULER_ANCHORS.map((ratio) => (
             <button
-              key={chapter.id}
+              key={ratio}
               type="button"
-              onClick={() => handleJumpToProgress(chapter.ratio)}
-              aria-label={chapter.label}
-              title={chapter.label}
-              style={{ top: `${chapter.ratio * 100}%` }}
-              className="absolute -right-1 h-4 w-7 -translate-y-1/2 cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-current"
+              onClick={() => handleJumpToRatio(ratio)}
+              aria-label={`${Math.round(ratio * 100)}%`}
+              style={{ top: `${ratio * 100}%` }}
+              className="absolute -right-1 h-4 w-6 -translate-y-1/2 cursor-pointer focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#C8994A]"
             />
           ))}
 
-          {/* Sliding active indicator */}
           <div
             ref={rulerMarkerRef}
             aria-hidden="true"
-            className={`pointer-events-none absolute right-0 top-0 -mt-[1px] h-[2px] w-7 transition-colors duration-500 ${
-              isLightChrome ? 'bg-[#111110]' : 'bg-[#f7f5f0]'
-            }`}
+            className="pointer-events-none absolute right-0 top-0 -mt-[1px] h-[2px] w-5 bg-[#C8994A]"
           />
         </div>
       </aside>
 
-      {/* Scroll animation section (unchanged 900vh + sticky 100dvh canvas stage) */}
-      <section
-        id="showcase"
-        ref={sectionRef}
-        aria-label="ሸማ ባርበር"
-        className="relative h-[900vh] w-full"
+      {/* Sticky 100dvh Canvas Stage */}
+      <div
+        ref={stageRef}
+        className="sticky top-0 z-0 h-[100dvh] w-full overflow-hidden bg-white transition-colors duration-200"
       >
-        <div
-          ref={stageRef}
-          className={`sticky top-0 h-[100dvh] w-full overflow-hidden transition-colors duration-500 ease-out ${
-            isLightStage ? 'bg-white' : 'bg-[#0a0a0a]'
-          }`}
-        >
-          <canvas
-            ref={canvasRef}
-            role="img"
-            aria-label={`ሸማ ባርበር — ${activeChapter.headline}`}
-            className="block h-full w-full"
-          />
+        <canvas
+          ref={canvasRef}
+          role="img"
+          aria-label="ሸማ ባርበር"
+          className="block h-full w-full"
+        />
 
-          {/* Soft dark shades ONLY on dark frames (37–164). Completely removed on white frames. */}
-          {!isLightStage ? (
-            <>
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-x-0 top-0 z-10 h-32 bg-gradient-to-b from-[#0a0a0a]/65 via-[#0a0a0a]/25 to-transparent"
-              />
-              <div
-                aria-hidden="true"
-                className="pointer-events-none absolute inset-x-0 bottom-0 z-10 h-[44dvh] bg-gradient-to-t from-[#0a0a0a]/88 via-[#0a0a0a]/45 to-transparent"
-              />
-            </>
-          ) : null}
-
-          {/* Floating style cards: one at a time between 30% and 85% scroll, alternating right & left (bottom on phones) */}
-          <AnimatePresence mode="wait">
-            {activeFloatingStyle ? (
-              <motion.div
-                key={activeFloatingStyle.id}
-                initial={{
-                  opacity: 0,
-                  y: 26,
-                  x: activeFloatingStyle.side === 'right' ? 24 : -24,
-                }}
-                animate={{ opacity: 1, y: 0, x: 0 }}
-                exit={{
-                  opacity: 0,
-                  y: -16,
-                  x: activeFloatingStyle.side === 'right' ? 20 : -20,
-                }}
-                transition={{ duration: 0.48, ease: CLIPPED_REVEAL_EASE }}
-                className={`absolute z-30 bottom-5 inset-x-4 md:bottom-auto md:inset-x-auto md:top-1/2 md:-translate-y-1/2 md:w-[320px] lg:w-[348px] ${
-                  activeFloatingStyle.side === 'right'
-                    ? 'md:right-12 lg:right-20 xl:right-28'
-                    : 'md:left-8 lg:left-16 xl:left-24'
-                }`}
-              >
-                <StyleCard
-                  styleItem={activeFloatingStyle}
-                  variant="floating"
-                  onLearnMore={onLearnMoreStyle}
-                />
-              </motion.div>
-            ) : null}
-          </AnimatePresence>
-
-          {/* Clipped-row headline + small uppercase-style chapter label & thin line */}
-          <motion.div
-            initial={{ opacity: 0, y: 20 }}
-            animate={
-              loaderDone ? { opacity: 1, y: 0 } : { opacity: 0, y: 20 }
-            }
-            transition={{
-              duration: 0.7,
-              delay: 0.25,
-              ease: CLIPPED_REVEAL_EASE,
-            }}
-            className={`pointer-events-none absolute inset-x-0 bottom-10 z-20 flex flex-col items-center px-6 text-center transition-opacity duration-300 sm:bottom-14 sm:px-12 lg:bottom-16 lg:px-16 ${
-              activeFloatingStyle ? 'opacity-0 md:opacity-100' : 'opacity-100'
-            }`}
-          >
-            {/* Small chapter label with thin hairline */}
-            <AnimatePresence mode="wait">
-              <motion.div
-                key={`label-${activeChapter.id}`}
-                initial={{ opacity: 0, y: 10 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -8 }}
-                transition={{ duration: 0.45, ease: CLIPPED_REVEAL_EASE }}
-                className={`mb-3 flex items-center gap-3 text-[11px] font-semibold tracking-[0.22em] transition-colors duration-500 sm:text-xs ${
-                  isLightStage ? 'text-[#111110]/70' : 'text-[#f7f5f0]/80'
-                }`}
-              >
-                <span
-                  aria-hidden="true"
-                  className={`h-px w-8 shrink-0 transition-colors duration-500 sm:w-10 ${
-                    isLightStage ? 'bg-[#111110]/45' : 'bg-[#f7f5f0]/60'
-                  }`}
-                />
-                <span className="whitespace-nowrap">
-                  {CHAPTER_LABELS[activeChapter.id]}
-                </span>
-                <span
-                  aria-hidden="true"
-                  className={`h-px w-8 shrink-0 transition-colors duration-500 sm:w-10 ${
-                    isLightStage ? 'bg-[#111110]/45' : 'bg-[#f7f5f0]/60'
-                  }`}
-                />
-              </motion.div>
-            </AnimatePresence>
-
-            {/* Huge tight headline sliding up out of a clipped row (0.8s, cubic-bezier(.77,0,.18,1)) */}
-            <div className="overflow-hidden py-1">
-              <AnimatePresence mode="wait">
-                <motion.h1
-                  key={activeChapter.id}
-                  initial={{ y: '110%' }}
-                  animate={{ y: '0%' }}
-                  exit={{ y: '-110%' }}
-                  transition={{ duration: 0.8, ease: CLIPPED_REVEAL_EASE }}
-                  className={`max-w-4xl font-black leading-[1.12] tracking-[-0.025em] [text-wrap:balance] transition-colors duration-500 text-[clamp(2.25rem,6.5vw,5.4rem)] ${
-                    isLightStage ? 'text-[#111110]' : 'text-[#f7f5f0]'
-                  }`}
-                >
-                  {activeChapter.headline}
-                </motion.h1>
-              </AnimatePresence>
-            </div>
-
-            {/* Animated mouse scroll hint */}
-            <motion.div
-              initial={{ opacity: 0, y: 12 }}
-              animate={
-                loaderDone && showScrollCue
-                  ? { opacity: 1, y: 0 }
-                  : { opacity: 0, y: 8 }
-              }
-              transition={{
-                duration: 0.55,
-                delay: loaderDone && showScrollCue ? 0.35 : 0,
-                ease: CLIPPED_REVEAL_EASE,
-              }}
-              aria-hidden={!showScrollCue}
-              className={`mt-6 flex flex-col items-center gap-2 text-[11px] font-medium tracking-[0.2em] transition-colors duration-500 ${
-                isLightStage ? 'text-[#111110]/70' : 'text-[#f7f5f0]/75'
-              }`}
-            >
-              <div
-                className={`flex h-[34px] w-[22px] items-start justify-center rounded-full border-[1.5px] pt-1.5 transition-colors duration-500 ${
-                  isLightStage ? 'border-[#111110]/55' : 'border-[#f7f5f0]/65'
-                }`}
-              >
-                <motion.span
-                  animate={{ y: [0, 10, 0], opacity: [1, 0.3, 1] }}
-                  transition={{
-                    duration: 1.8,
-                    repeat: Infinity,
-                    ease: 'easeInOut',
-                  }}
-                  className={`h-1.5 w-1 rounded-full transition-colors duration-500 ${
-                    isLightStage ? 'bg-[#111110]' : 'bg-[#f7f5f0]'
-                  }`}
-                />
-              </div>
-              <span>ይሸብልሉ</span>
-            </motion.div>
-          </motion.div>
-
-          {/* Hairline bottom scroll progress bar */}
+        {/* All 6 floating style cards pre-mounted once; toggled via transform/opacity refs (zero scroll re-renders) */}
+        {BARBERSHOP_STYLES.map((styleItem, idx) => (
           <div
+            key={styleItem.id}
+            ref={(el) => {
+              floatingCardRefs.current[idx] = el;
+            }}
             aria-hidden="true"
-            className={`pointer-events-none absolute inset-x-0 bottom-0 z-30 h-[2px] ${
-              isLightStage ? 'bg-[#111110]/10' : 'bg-[#f7f5f0]/15'
+            style={{
+              opacity: 0,
+              pointerEvents: 'none',
+            }}
+            className={`absolute z-30 bottom-20 inset-x-3 transition-[opacity,transform] duration-300 ease-out md:bottom-auto md:inset-x-auto md:top-[56%] md:w-[236px] lg:w-[272px] xl:w-[296px] ${
+              styleItem.side === 'right'
+                ? 'md:right-7 lg:right-9 xl:right-10'
+                : 'md:left-4 lg:left-6 xl:left-8'
             }`}
           >
-            <div
-              ref={progressBarRef}
-              className={`h-full w-full origin-left scale-x-0 transition-colors duration-500 ${
-                isLightStage ? 'bg-[#111110]' : 'bg-[#f7f5f0]'
-              }`}
+            <StyleCard
+              styleItem={styleItem}
+              variant="floating"
+              onLearnMore={onLearnMoreStyle}
             />
           </div>
+        ))}
+
+        {/* Small scroll hint at the very bottom (only element over animation) */}
+        <div
+          ref={scrollCueRef}
+          style={{
+            opacity: 1,
+            color: 'rgba(23, 17, 13, 0.82)',
+          }}
+          className="pointer-events-none absolute inset-x-0 bottom-[78px] z-20 flex flex-col items-center gap-1.5 text-[11px] font-bold tracking-[0.18em] transition-[opacity,transform,color] duration-200 md:bottom-5"
+        >
+          <div
+            ref={scrollCueMouseRef}
+            style={{ borderColor: 'rgba(23, 17, 13, 0.6)' }}
+            className="flex h-[30px] w-[20px] items-start justify-center rounded-full border-[1.5px] pt-1.5 transition-colors duration-200"
+          >
+            <span
+              ref={scrollCueDotRef}
+              style={{ backgroundColor: '#17110D' }}
+              className="shema-mouse-dot h-1.5 w-1 rounded-full transition-colors duration-200"
+            />
+          </div>
+          <span>ይሸብልሉ</span>
         </div>
-      </section>
-    </>
+      </div>
+
+      {/* 900dvh scroll track spacer */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none h-[900dvh] w-full"
+      />
+
+      {/* Full-width SQUARE solid black #070707 sheet sliding up over the pinned last frame */}
+      <div
+        ref={sheetRef}
+        className="relative z-20 -mt-[100dvh] w-full overflow-x-clip rounded-none bg-[#070707] text-[#F1EEE8]"
+      >
+        {children}
+      </div>
+    </div>
   );
 }

@@ -19,27 +19,26 @@ export default function StyleCard({
 
   return (
     <article
-      className={`group flex flex-col overflow-hidden rounded-[20px] bg-white text-[#111110] transition-all duration-300 ease-out hover:-translate-y-1.5 ${
+      className={`group flex flex-col overflow-hidden rounded-[20px] bg-[#F1EEE8] text-[#17110D] transition-transform duration-300 ease-out hover:-translate-y-1.5 ${
         isFloating
-          ? 'shadow-[0_28px_72px_-16px_rgba(0,0,0,0.34)]'
-          : 'shadow-[0_22px_54px_-18px_rgba(17,17,16,0.16)] hover:shadow-[0_32px_68px_-18px_rgba(17,17,16,0.24)]'
+          ? 'ring-1 ring-[#17110D]/10 md:shadow-[0_24px_60px_-14px_rgba(0,0,0,0.48)]'
+          : 'md:shadow-[0_20px_48px_-18px_rgba(0,0,0,0.55)]'
       }`}
     >
-      {/* Clean portrait thumbnail */}
+      {/* Portrait thumbnail (desktop floating + all grid cards) */}
       <div
         className={`relative w-full overflow-hidden bg-[#1a1a18] ${
-          isFloating
-            ? 'hidden aspect-[4/3] sm:block'
-            : 'aspect-[4/3]'
+          isFloating ? 'hidden aspect-[4/3] md:block' : 'aspect-[4/3]'
         }`}
       >
         <Image
           src={styleItem.image}
           alt={styleItem.imageAlt}
           fill
+          loading="lazy"
           sizes={
             isFloating
-              ? '(max-width: 768px) 100px, 340px'
+              ? '(max-width: 760px) 76px, 300px'
               : '(max-width: 640px) 100vw, (max-width: 1024px) 50vw, 33vw'
           }
           referrerPolicy="no-referrer"
@@ -47,81 +46,91 @@ export default function StyleCard({
         />
       </div>
 
-      {/* Content row (compact horizontal on mobile floating card) */}
-      <div className={isFloating ? 'p-4 sm:p-5' : 'flex flex-1 flex-col p-6'}>
+      <div className={isFloating ? 'p-3.5 md:p-4 lg:p-5' : 'flex flex-1 flex-col p-6'}>
+        {/* Compact horizontal card on phones (< 760px) so it sits cleanly below the frame */}
         {isFloating ? (
-          <div className="flex items-start gap-3.5 sm:hidden">
-            <div className="relative h-20 w-20 shrink-0 overflow-hidden rounded-[14px] bg-[#1a1a18]">
+          <div className="flex items-center gap-3 md:hidden">
+            <div className="relative h-[68px] w-[68px] shrink-0 overflow-hidden rounded-[12px] bg-[#1a1a18]">
               <Image
                 src={styleItem.image}
                 alt={styleItem.imageAlt}
                 fill
-                sizes="80px"
+                loading="lazy"
+                sizes="68px"
                 referrerPolicy="no-referrer"
                 className="object-cover object-top"
               />
             </div>
             <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-1.5 text-xs text-[#111110]/55">
+              <div className="flex items-center gap-1.5 text-[11px] font-bold text-[#4B3E34]">
                 <span className="tabular-nums">{styleItem.order}</span>
                 <span aria-hidden="true">·</span>
                 <span>{styleItem.tag}</span>
-                <span aria-hidden="true">·</span>
-                <span className="font-semibold text-[#111110] tabular-nums">
-                  {styleItem.priceBirr} ብር
-                </span>
               </div>
-              <h3 className="mt-1 truncate text-base font-bold text-[#111110]">
+              <h3 className="mt-0.5 truncate text-base font-black text-[#17110D]">
                 {styleItem.name}
               </h3>
-              <p className="mt-1 line-clamp-2 text-xs leading-relaxed text-[#111110]/70">
-                {styleItem.shortDescription}
+              <p className="mt-0.5 text-sm font-black text-[#8A6220] tabular-nums">
+                {styleItem.priceBirr} ብር
               </p>
             </div>
+            <button
+              type="button"
+              onClick={() => onLearnMore(styleItem)}
+              aria-label={`${styleItem.name} — ተጨማሪ ይወቁ`}
+              className="flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[#C8994A] text-[#070707] transition-transform duration-200 hover:scale-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#17110D]"
+            >
+              <ArrowUpRight className="h-4 w-4" strokeWidth={2.5} />
+            </button>
           </div>
         ) : null}
 
-        <div className={isFloating ? 'hidden sm:block' : 'flex-1'}>
-          <div className="flex items-center justify-between gap-2 text-xs text-[#111110]/55">
+        {/* Desktop floating & grid card body */}
+        <div className={isFloating ? 'hidden md:block' : 'flex-1'}>
+          <div className="flex items-center justify-between gap-2 text-xs font-bold text-[#4B3E34]">
             <div className="flex items-center gap-2">
-              <span className="font-medium tabular-nums">{styleItem.order}</span>
+              <span className="tabular-nums">{styleItem.order}</span>
               <span aria-hidden="true">·</span>
               <span>{styleItem.tag}</span>
             </div>
-            <span className="text-sm font-bold text-[#111110] tabular-nums">
+            <span
+              className={`font-black text-[#8A6220] tabular-nums ${
+                isFloating ? 'text-base' : 'text-xl'
+              }`}
+            >
               {styleItem.priceBirr} ብር
             </span>
           </div>
 
           <h3
-            className={`mt-2.5 font-bold tracking-[-0.01em] text-[#111110] ${
-              isFloating ? 'text-xl' : 'text-[22px]'
+            className={`mt-2.5 font-black tracking-[-0.015em] text-[#17110D] ${
+              isFloating ? 'text-lg lg:text-xl' : 'text-[26px] leading-tight'
             }`}
           >
             {styleItem.name}
           </h3>
 
           <p
-            className={`mt-2 leading-relaxed text-[#111110]/70 ${
-              isFloating ? 'text-[13px]' : 'text-[15px]'
+            className={`mt-2 font-bold leading-relaxed text-[#4B3E34] ${
+              isFloating ? 'line-clamp-2 text-xs lg:text-[13px]' : 'text-[15px]'
             }`}
           >
             {styleItem.shortDescription}
           </p>
         </div>
 
-        {/* Action row with "ተጨማሪ ይወቁ" and round black arrow button */}
+        {/* Action row with brass gold arrow button */}
         <div
           className={`flex items-center justify-between gap-3 ${
             isFloating
-              ? 'mt-3.5 border-t border-[#111110]/8 pt-3 sm:mt-5 sm:pt-4'
-              : 'mt-6 border-t border-[#111110]/8 pt-4'
+              ? 'hidden border-t border-[#17110D]/10 pt-3.5 md:mt-4 md:flex'
+              : 'mt-6 border-t border-[#17110D]/10 pt-4'
           }`}
         >
           <button
             type="button"
             onClick={() => onLearnMore(styleItem)}
-            className="cursor-pointer whitespace-nowrap text-sm font-semibold text-[#111110] underline-offset-4 transition-colors hover:text-[#111110]/70 hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#111110]/40 focus-visible:ring-offset-2"
+            className="cursor-pointer whitespace-nowrap text-sm font-bold text-[#17110D] underline-offset-4 transition-colors hover:text-[#8A6220] hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#17110D]/50 focus-visible:ring-offset-2"
           >
             ተጨማሪ ይወቁ
           </button>
@@ -130,9 +139,9 @@ export default function StyleCard({
             type="button"
             onClick={() => onLearnMore(styleItem)}
             aria-label={`${styleItem.name} — ተጨማሪ ይወቁ`}
-            className="flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[#111110] text-white transition-transform duration-300 ease-out group-hover:rotate-12 hover:bg-[#2a2a28] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#111110] focus-visible:ring-offset-2"
+            className="flex h-10 w-10 shrink-0 cursor-pointer items-center justify-center rounded-full bg-[#C8994A] text-[#070707] transition-transform duration-300 ease-out group-hover:rotate-12 hover:bg-[#d6aa5f] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#17110D] focus-visible:ring-offset-2"
           >
-            <ArrowUpRight className="h-4 w-4" strokeWidth={2} />
+            <ArrowUpRight className="h-4 w-4" strokeWidth={2.5} />
           </button>
         </div>
       </div>
