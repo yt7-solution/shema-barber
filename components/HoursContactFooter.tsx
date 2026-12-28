@@ -157,7 +157,7 @@ export default function HoursContactFooter() {
       <section
         id="contact"
         aria-label="የስራ ሰዓታት እና አድራሻ"
-        className="scroll-mt-20 border-t border-[#C8994A]/20 bg-[#070707] px-5 pt-16 pb-14 text-[#F1EEE8] sm:px-10 sm:pt-20 sm:pb-16 lg:px-14"
+        className="scroll-mt-20 border-t border-[#C8994A]/20 bg-[#070707] px-5 pt-16 pb-14 text-[#F1EEE8] [content-visibility:auto] [contain-intrinsic-size:auto_640px] sm:px-10 sm:pt-20 sm:pb-16 lg:px-14"
       >
         <div className="mx-auto max-w-[1280px]">
           <ClippedHeadline
@@ -254,7 +254,7 @@ export default function HoursContactFooter() {
                     {/* Soft glow layer animated via opacity only */}
                     <span
                       aria-hidden="true"
-                      className="pointer-events-none absolute -inset-1 rounded-full bg-[#C8994A]/25 opacity-0 transition-opacity duration-300 group-hover:opacity-100 md:blur-md"
+                      className="pointer-events-none absolute -inset-2 rounded-full bg-[radial-gradient(circle,rgba(200,153,74,0.34)_0%,rgba(200,153,74,0)_70%)] opacity-0 transition-opacity duration-300 group-hover:opacity-100"
                     />
                     {/* Gold fill layer animated via opacity only */}
                     <span

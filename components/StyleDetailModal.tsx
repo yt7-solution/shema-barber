@@ -49,7 +49,7 @@ export default function StyleDetailModal({
           exit={{ opacity: 0 }}
           transition={{ duration: 0.22 }}
           onClick={onClose}
-          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/82 p-4 sm:p-6 md:backdrop-blur-sm"
+          className="fixed inset-0 z-[70] flex items-center justify-center bg-black/84 p-4 sm:p-6"
         >
           <motion.div
             initial={{ opacity: 0, y: 24, scale: 0.97 }}

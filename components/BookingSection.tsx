@@ -151,7 +151,7 @@ export default function BookingSection({
     <section
       id="booking"
       aria-labelledby="booking-heading"
-      className="scroll-mt-20 border-t border-[#C8994A]/20 bg-[#070707] px-5 py-16 text-[#F1EEE8] sm:px-10 sm:py-20 lg:px-14"
+      className="scroll-mt-20 border-t border-[#C8994A]/20 bg-[#070707] px-5 py-16 text-[#F1EEE8] [content-visibility:auto] [contain-intrinsic-size:auto_1000px] sm:px-10 sm:py-20 lg:px-14"
     >
       <div className="mx-auto max-w-[1280px]">
         <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-end">

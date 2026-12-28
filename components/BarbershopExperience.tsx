@@ -59,7 +59,7 @@ export default function BarbershopExperience() {
           <section
             id="styles"
             aria-labelledby="styles-heading"
-            className="scroll-mt-20 bg-[#070707] px-5 pt-6 pb-16 text-[#F1EEE8] sm:px-10 sm:pt-10 sm:pb-20 lg:px-14"
+            className="scroll-mt-20 bg-[#070707] px-5 pt-6 pb-16 text-[#F1EEE8] [content-visibility:auto] [contain-intrinsic-size:auto_1100px] sm:px-10 sm:pt-10 sm:pb-20 lg:px-14"
           >
             <div className="mx-auto max-w-[1280px]">
               {/* Elegant thin gold line barber tool icons filling top area */}

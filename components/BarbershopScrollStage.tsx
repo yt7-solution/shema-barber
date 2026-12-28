@@ -11,10 +11,15 @@ import { AnimatePresence, motion } from 'motion/react';
 import { Menu, X } from 'lucide-react';
 import {
   MOBILE_BREAKPOINT,
-  TOTAL_FRAMES,
+  getFrameCount,
   getFrameUrl,
-  isLightFrame,
+  isLightProgress,
 } from '@/lib/scroll-frames';
+import {
+  createFrameRenderer,
+  type DecodedFrame,
+  type FrameRenderer,
+} from '@/lib/frame-renderer';
 import {
   BARBERSHOP_STYLES,
   getActiveFloatingStyleIndex,
@@ -25,16 +30,28 @@ import StyleCard from '@/components/StyleCard';
 
 const RULER_TICKS = 21;
 const RULER_HEIGHT_PX = 148;
-const ACTIVE_SCRUB_VH = 800;
 const MOBILE_NAV_HEIGHT_PX = 64;
 
-// Keep ~30 decoded ImageBitmaps around the current frame
-const MAX_DECODED_BITMAPS = 30;
-const BITMAP_WINDOW_RADIUS = 14;
-const DECODE_CONCURRENCY_DESKTOP = 5;
+const FETCH_CONCURRENCY = 6;
+const FETCH_MAX_RETRIES = 3;
+const RETRY_DELAYS_MS = [250, 600, 1200] as const;
+
+const MAX_DECODED_DESKTOP = 32;
+const MAX_DECODED_MOBILE = 20;
+const DECODE_CONCURRENCY_DESKTOP = 4;
 const DECODE_CONCURRENCY_MOBILE = 3;
-const WARM_CONCURRENCY_DESKTOP = 4;
-const WARM_CONCURRENCY_MOBILE = 3;
+
+const MAX_DPR_DESKTOP = 1.5;
+const MAX_DPR_MOBILE = 1.25;
+
+// Ignore height-only mobile address-bar resizes under 120px
+const MIN_HEIGHT_RESIZE_PX = 120;
+
+// Exponential damping rate & max glide speed (in frames/sec as a fraction of count)
+const DAMPING_RATE = 8;
+const MAX_DT_SEC = 0.05;
+const MAX_SPEED_FRACTION_PER_SEC = 0.55;
+const SETTLE_EPSILON = 0.002;
 
 const NAV_LINKS = [
   { label: 'ትዕይንት', href: '#showcase' },
@@ -45,45 +62,55 @@ const NAV_LINKS = [
 
 const RULER_ANCHORS = [0, 0.25, 0.5, 0.75, 1] as const;
 
-type FrameDrawable = ImageBitmap | HTMLImageElement;
-
-interface CachedFrame {
-  source: FrameDrawable;
-  width: number;
-  height: number;
-  isBitmap: boolean;
-}
-
-function closeCachedFrame(entry: CachedFrame) {
+function closeDecoded(entry: DecodedFrame) {
   if (entry.isBitmap && 'close' in entry.source) {
     try {
       entry.source.close();
     } catch {
-      // Safe guard if already closed
+      // Already closed
     }
   }
 }
 
-function findNearestCached(
+function findNearestDecoded(
   targetIndex: number,
-  cache: Map<number, CachedFrame>
-): { index: number; entry: CachedFrame } | null {
+  count: number,
+  cache: Map<number, DecodedFrame>
+): { index: number; entry: DecodedFrame } | null {
   const direct = cache.get(targetIndex);
   if (direct) return { index: targetIndex, entry: direct };
 
-  for (let offset = 1; offset < TOTAL_FRAMES; offset += 1) {
+  for (let offset = 1; offset < count; offset += 1) {
     const prev = targetIndex - offset;
     if (prev >= 0) {
       const entry = cache.get(prev);
       if (entry) return { index: prev, entry };
     }
     const next = targetIndex + offset;
-    if (next < TOTAL_FRAMES) {
+    if (next < count) {
       const entry = cache.get(next);
       if (entry) return { index: next, entry };
     }
   }
   return null;
+}
+
+function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
+    const id = window.setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(id);
+      resolve();
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
 interface BarbershopScrollStageProps {
@@ -104,158 +131,203 @@ export default function BarbershopScrollStage({
   const scrollCueRef = useRef<HTMLDivElement | null>(null);
   const scrollCueMouseRef = useRef<HTMLDivElement | null>(null);
   const scrollCueDotRef = useRef<HTMLSpanElement | null>(null);
+  const loaderOverlayRef = useRef<HTMLDivElement | null>(null);
   const loaderBarRef = useRef<HTMLDivElement | null>(null);
+  const loaderLabelRef = useRef<HTMLSpanElement | null>(null);
+  const debugHudRef = useRef<HTMLDivElement | null>(null);
   const floatingCardRefs = useRef<(HTMLDivElement | null)[]>([]);
 
-  const cacheRef = useRef<Map<number, CachedFrame>>(new Map());
+  // Engine storage (pure refs — zero React state updates on scroll)
+  const rendererRef = useRef<FrameRenderer | null>(null);
+  const blobCacheRef = useRef<Map<number, Blob>>(new Map());
+  const failedBlobsRef = useRef<Set<number>>(new Set());
+  const decodedCacheRef = useRef<Map<number, DecodedFrame>>(new Map());
   const inFlightDecodeRef = useRef<Set<number>>(new Set());
-  const warmedRef = useRef<Set<number>>(new Set());
-  const failedRef = useRef<Set<number>>(new Set());
-  const abortControllersRef = useRef<Map<number, AbortController>>(new Map());
+  const fetchAbortRef = useRef<AbortController | null>(null);
 
-  const targetProgressRef = useRef<number>(0);
-  const easedProgressRef = useRef<number>(0);
-  const isMobileRef = useRef<boolean>(false);
+  // Cached layout metrics (read ONLY on mount & meaningful resize)
+  const metricsRef = useRef({
+    vw: 0,
+    vh: 0,
+    canvasW: 0,
+    canvasH: 0,
+    dpr: 1,
+    sheetOffsetTop: 1,
+    activeScrubPx: 1,
+    isMobile: false,
+    frameCount: getFrameCount(false),
+  });
+
+  // Motion & loop refs
+  const targetFrameRef = useRef<number>(0);
+  const currentFrameRef = useRef<number>(0);
+  const scrollDirRef = useRef<1 | -1>(1);
   const sheetCoveredRef = useRef<boolean>(false);
   const sheetEnteredRef = useRef<boolean>(false);
-  const lastDrawKeyRef = useRef<string>('');
-  const lastDomStateKeyRef = useRef<string>('');
-  const lastPrefetchCenterRef = useRef<number>(-999);
+  const allBlobsLoadedRef = useRef<boolean>(false);
   const loadGenRef = useRef<number>(0);
   const rafRef = useRef<number | null>(null);
   const lastRafTimeRef = useRef<number>(0);
+  const lastDrawKeyRef = useRef<string>('');
+  const lastDomStateKeyRef = useRef<string>('');
+  const lastRulerPxRef = useRef<number>(-1);
+  const lastDecodeCenterRef = useRef<number>(-999);
   const stepAnimationRef = useRef<((now: number) => void) | null>(null);
 
-  // Non-scroll UI state only (never updated during scroll)
-  const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
-  const [loaderDone, setLoaderDone] = useState<boolean>(false);
+  // Debug FPS metrics (?debug=1)
+  const debugEnabledRef = useRef<boolean>(false);
+  const fpsFramesRef = useRef<number>(0);
+  const fpsWindowStartRef = useRef<number>(0);
+  const currentFpsRef = useRef<number>(0);
+  const lastDebugPaintRef = useRef<number>(0);
 
-  const getDpr = useCallback(() => {
-    const cap = isMobileRef.current ? 1.5 : 2;
-    return Math.min(window.devicePixelRatio || 1, cap);
+  // Non-scroll UI state (never updated during scroll)
+  const [mobileMenuOpen, setMobileMenuOpen] = useState<boolean>(false);
+  const [forceCanvas2D, setForceCanvas2D] = useState<boolean>(false);
+
+  const updateDebugHud = useCallback((now: number, force = false) => {
+    if (!debugEnabledRef.current || !debugHudRef.current) return;
+    if (!force && now - lastDebugPaintRef.current < 250) return;
+    lastDebugPaintRef.current = now;
+
+    const m = metricsRef.current;
+    const missing = failedBlobsRef.current.size;
+    const decoded = decodedCacheRef.current.size;
+    const blobs = blobCacheRef.current.size;
+    const mode = rendererRef.current?.mode === 'webgl' ? 'WebGL' : '2D';
+    debugHudRef.current.textContent = `FPS: ${currentFpsRef.current} · Missing: ${missing} · ${blobs}/${m.frameCount} · Decoded: ${decoded} · ${mode}`;
   }, []);
 
-  const evictDistantFrames = useCallback((centerIndex: number) => {
-    const cache = cacheRef.current;
-    if (cache.size <= MAX_DECODED_BITMAPS) return;
+  const cacheMetrics = useCallback(() => {
+    const stage = stageRef.current;
+    const canvas = canvasRef.current;
+    const sheet = sheetRef.current;
+    if (!stage || !canvas) return;
 
-    const candidates: Array<{ idx: number; dist: number }> = [];
-    for (const idx of cache.keys()) {
-      if (idx === 0 || idx === TOTAL_FRAMES - 1) continue;
-      candidates.push({ idx, dist: Math.abs(idx - centerIndex) });
+    const vw = window.innerWidth || 1;
+    const vh = window.innerHeight || 1;
+    const isMobile = vw < MOBILE_BREAKPOINT;
+    const frameCount = getFrameCount(isMobile);
+    const maxDpr = isMobile ? MAX_DPR_MOBILE : MAX_DPR_DESKTOP;
+    const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
+
+    const stageW = stage.clientWidth || vw;
+    const stageH = stage.clientHeight || vh;
+    const canvasW = Math.max(1, Math.round(stageW * dpr));
+    const canvasH = Math.max(1, Math.round(stageH * dpr));
+
+    if (canvas.width !== canvasW || canvas.height !== canvasH) {
+      canvas.width = canvasW;
+      canvas.height = canvasH;
     }
 
-    candidates.sort((a, b) => b.dist - a.dist);
-    const toRemove = cache.size - MAX_DECODED_BITMAPS;
+    const sheetOffsetTop = sheet ? sheet.offsetTop : stageH * 9;
+    const activeScrubPx = Math.max(1, sheetOffsetTop - vh);
+
+    metricsRef.current = {
+      vw,
+      vh,
+      canvasW,
+      canvasH,
+      dpr,
+      sheetOffsetTop,
+      activeScrubPx,
+      isMobile,
+      frameCount,
+    };
+
+    rendererRef.current?.resize(canvasW, canvasH);
+    lastDrawKeyRef.current = '';
+  }, []);
+
+  const evictDecodedFrames = useCallback((centerIndex: number) => {
+    const cache = decodedCacheRef.current;
+    const { isMobile } = metricsRef.current;
+    const limit = isMobile ? MAX_DECODED_MOBILE : MAX_DECODED_DESKTOP;
+    if (cache.size <= limit) return;
+
+    const dir = scrollDirRef.current;
+    const candidates: Array<{ idx: number; score: number }> = [];
+
+    for (const idx of cache.keys()) {
+      const delta = idx - centerIndex;
+      const absDist = Math.abs(delta);
+      // Keep frames ahead of scroll direction longer; evict behind/far frames first
+      const isAhead = delta * dir > 0;
+      const score = isAhead ? absDist * 0.5 : absDist;
+      candidates.push({ idx, score });
+    }
+
+    candidates.sort((a, b) => b.score - a.score);
+    const toRemove = cache.size - limit;
 
     for (let i = 0; i < toRemove && i < candidates.length; i += 1) {
       const victim = candidates[i].idx;
       const entry = cache.get(victim);
       if (entry) {
-        closeCachedFrame(entry);
+        closeDecoded(entry);
         cache.delete(victim);
       }
     }
   }, []);
 
-  const drawDrawable = useCallback(
-    (
-      ctx: CanvasRenderingContext2D,
-      entry: CachedFrame,
-      canvasW: number,
-      canvasH: number,
-      dpr: number
-    ) => {
-      if (entry.width <= 0 || entry.height <= 0) return;
+  const renderFrame = useCallback((f: number, force = false) => {
+    const renderer = rendererRef.current;
+    if (!renderer) return;
 
-      if (isMobileRef.current) {
-        // Phones (<760px): full frame cleanly below the 64px nav
-        const navOffset = Math.round(MOBILE_NAV_HEIGHT_PX * dpr);
-        const availH = Math.max(1, canvasH - navOffset);
-        const scale = Math.min(canvasW / entry.width, availH / entry.height);
-        const drawW = entry.width * scale;
-        const drawH = entry.height * scale;
-        const dx = (canvasW - drawW) / 2;
-        const dy = navOffset;
-        ctx.drawImage(entry.source, dx, dy, drawW, drawH);
-      } else {
-        // Desktop (>=760px): cover anchored to top (dy = 0) so heads never cut off
-        const scale = Math.max(canvasW / entry.width, canvasH / entry.height);
-        const drawW = entry.width * scale;
-        const drawH = entry.height * scale;
-        const dx = (canvasW - drawW) / 2;
-        const dy = 0;
-        ctx.drawImage(entry.source, dx, dy, drawW, drawH);
-      }
-    },
-    []
-  );
+    const { frameCount, isMobile, dpr, canvasW, canvasH } = metricsRef.current;
+    const clamped = Math.min(Math.max(f, 0), frameCount - 1);
+    const floorIdx = Math.floor(clamped);
+    const ceilIdx = Math.min(frameCount - 1, floorIdx + 1);
+    const frac = clamped - floorIdx;
+    const progress = clamped / Math.max(1, frameCount - 1);
+    const isLight = isLightProgress(progress);
 
-  const renderCanvas = useCallback(
-    (progress: number, force = false) => {
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext('2d', { alpha: false });
-      if (!ctx) return;
+    const cache = decodedCacheRef.current;
+    const readyA = findNearestDecoded(floorIdx, frameCount, cache);
+    if (!readyA) return;
 
-      const canvasW = canvas.width;
-      const canvasH = canvas.height;
-      if (canvasW === 0 || canvasH === 0) return;
+    const directB = ceilIdx !== floorIdx ? cache.get(ceilIdx) ?? null : null;
+    const readyB =
+      directB && ceilIdx !== readyA.index
+        ? { index: ceilIdx, entry: directB }
+        : null;
 
-      const frameFloat = progress * (TOTAL_FRAMES - 1);
-      const baseIdx = Math.floor(frameFloat);
-      const nextIdx = Math.min(TOTAL_FRAMES - 1, baseIdx + 1);
-      const blend = frameFloat - baseIdx;
-      const targetFrame = Math.round(frameFloat) + 1;
-      const lightBg = isLightFrame(targetFrame);
+    const useBlend = readyB !== null && frac > 0.005;
+    const quantizedBlend = useBlend ? Math.round(frac * 100) : 0;
+    const drawKey = `${readyA.index}|${useBlend ? readyB!.index : -1}|${quantizedBlend}|${isLight ? 1 : 0}|${canvasW}x${canvasH}`;
 
-      const cache = cacheRef.current;
-      const primary = findNearestCached(baseIdx, cache);
-      const secondary =
-        nextIdx !== baseIdx && blend > 0.02 ? cache.get(nextIdx) ?? null : null;
-      const useCrossFade =
-        primary !== null &&
-        secondary !== null &&
-        primary.index !== nextIdx &&
-        blend > 0.02 &&
-        blend < 0.98;
+    if (!force && drawKey === lastDrawKeyRef.current) return;
+    lastDrawKeyRef.current = drawKey;
 
-      const drawKey = `${primary ? primary.index : -1}|${useCrossFade ? nextIdx : -1}|${useCrossFade ? Math.round(blend * 20) : 0}|${lightBg ? 1 : 0}|${canvasW}x${canvasH}|${isMobileRef.current ? 1 : 0}`;
-      if (!force && drawKey === lastDrawKeyRef.current) return;
-      lastDrawKeyRef.current = drawKey;
+    renderer.draw({
+      frameA: readyA.entry,
+      indexA: readyA.index,
+      frameB: useBlend ? readyB!.entry : null,
+      indexB: useBlend ? readyB!.index : readyA.index,
+      blend: useBlend ? frac : 0,
+      isLight,
+      isMobile,
+      navHeightCss: MOBILE_NAV_HEIGHT_PX,
+      dpr,
+    });
+  }, []);
 
-      ctx.globalAlpha = 1;
-      ctx.fillStyle = lightBg ? '#FFFFFF' : '#0A0A0A';
-      ctx.fillRect(0, 0, canvasW, canvasH);
+  // Only mutates DOM when discrete index/theme state actually changes
+  const updateChrome = useCallback((f: number) => {
+    const { frameCount, isMobile } = metricsRef.current;
+    const progress = Math.min(Math.max(f / Math.max(1, frameCount - 1), 0), 1);
 
-      if (primary) {
-        const dpr = getDpr();
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = 'high';
-
-        drawDrawable(ctx, primary.entry, canvasW, canvasH, dpr);
-
-        if (useCrossFade && secondary) {
-          ctx.globalAlpha = blend;
-          drawDrawable(ctx, secondary, canvasW, canvasH, dpr);
-          ctx.globalAlpha = 1;
-        }
-      }
-    },
-    [drawDrawable, getDpr]
-  );
-
-  // Direct DOM mutations only — zero React state updates during scroll!
-  const updateDomFromProgress = useCallback((progress: number) => {
-    if (rulerMarkerRef.current) {
-      rulerMarkerRef.current.style.transform = `translate3d(0, ${progress * RULER_HEIGHT_PX}px, 0)`;
+    const rulerPx = Math.round(progress * RULER_HEIGHT_PX);
+    if (rulerMarkerRef.current && rulerPx !== lastRulerPxRef.current) {
+      lastRulerPxRef.current = rulerPx;
+      rulerMarkerRef.current.style.transform = `translate3d(0, ${rulerPx}px, 0)`;
     }
 
-    const frame = Math.round(progress * (TOTAL_FRAMES - 1)) + 1;
-    const isLight = isLightFrame(frame);
+    const isLight = isLightProgress(progress);
     const sheetEntered = sheetEnteredRef.current;
     const styleIdx = sheetEntered ? -1 : getActiveFloatingStyleIndex(progress);
-    const showCue = !sheetEntered && frame <= 8 && styleIdx < 0;
+    const showCue = !sheetEntered && progress <= 7 / 179 && styleIdx < 0;
 
     const stateKey = `${isLight ? 1 : 0}|${sheetEntered ? 1 : 0}|${styleIdx}|${showCue ? 1 : 0}`;
     if (stateKey === lastDomStateKeyRef.current) return;
@@ -301,7 +373,6 @@ export default function BarbershopScrollStage({
         : '#F1EEE8';
     }
 
-    // Toggle all 6 pre-mounted floating style cards via transform & opacity only
     for (let i = 0; i < BARBERSHOP_STYLES.length; i += 1) {
       const cardEl = floatingCardRefs.current[i];
       if (!cardEl) continue;
@@ -312,7 +383,7 @@ export default function BarbershopScrollStage({
       cardEl.style.pointerEvents = isActive ? 'auto' : 'none';
       cardEl.setAttribute('aria-hidden', isActive ? 'false' : 'true');
 
-      if (isMobileRef.current) {
+      if (isMobile) {
         cardEl.style.transform = isActive
           ? 'translate3d(0, 0, 0)'
           : 'translate3d(0, 18px, 0)';
@@ -325,163 +396,91 @@ export default function BarbershopScrollStage({
     }
   }, []);
 
-  const decodeFrame = useCallback(
-    async (
-      index: number,
-      mobile: boolean,
-      generation: number
-    ): Promise<boolean> => {
+  const decodeSingleBlob = useCallback(
+    async (index: number, generation: number): Promise<boolean> => {
       if (
         loadGenRef.current !== generation ||
-        cacheRef.current.has(index) ||
-        inFlightDecodeRef.current.has(index) ||
-        failedRef.current.has(index)
+        decodedCacheRef.current.has(index) ||
+        inFlightDecodeRef.current.has(index)
       ) {
         return false;
       }
 
-      const url = getFrameUrl(index + 1, mobile);
+      const blob = blobCacheRef.current.get(index);
+      if (!blob) return false;
+
       inFlightDecodeRef.current.add(index);
-      const controller = new AbortController();
-      abortControllersRef.current.set(index, controller);
 
       try {
-        let cached: CachedFrame | null = null;
+        let decoded: DecodedFrame;
 
         if (typeof createImageBitmap === 'function') {
-          const response = await fetch(url, {
-            mode: 'cors',
-            signal: controller.signal,
-            cache: 'force-cache',
-          });
-          if (!response.ok) throw new Error(`HTTP ${response.status}`);
-          const blob = await response.blob();
-          warmedRef.current.add(index);
-
           const bitmap = await createImageBitmap(blob);
           if (loadGenRef.current !== generation) {
             bitmap.close();
             return false;
           }
-
-          cached = {
+          decoded = {
             source: bitmap,
             width: bitmap.width,
             height: bitmap.height,
             isBitmap: true,
           };
         } else {
-          const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-            const el = new Image();
-            el.crossOrigin = 'anonymous';
-            el.decoding = 'async';
-            el.onload = () => resolve(el);
-            el.onerror = () => reject(new Error('Image load failed'));
-            el.src = url;
-          });
-
-          if (loadGenRef.current !== generation) return false;
-          warmedRef.current.add(index);
-
-          cached = {
-            source: img,
-            width: img.naturalWidth,
-            height: img.naturalHeight,
-            isBitmap: false,
-          };
-        }
-
-        if (cached && cached.width > 0) {
-          cacheRef.current.set(index, cached);
-          const centerIndex = Math.round(
-            easedProgressRef.current * (TOTAL_FRAMES - 1)
-          );
-          evictDistantFrames(centerIndex);
-
-          if (!sheetCoveredRef.current) {
-            renderCanvas(easedProgressRef.current);
+          const objectUrl = URL.createObjectURL(blob);
+          try {
+            const img = await new Promise<HTMLImageElement>(
+              (resolve, reject) => {
+                const el = new Image();
+                el.decoding = 'async';
+                el.onload = () => resolve(el);
+                el.onerror = () => reject(new Error('Decode error'));
+                el.src = objectUrl;
+              }
+            );
+            if (loadGenRef.current !== generation) return false;
+            decoded = {
+              source: img,
+              width: img.naturalWidth,
+              height: img.naturalHeight,
+              isBitmap: false,
+            };
+          } finally {
+            URL.revokeObjectURL(objectUrl);
           }
-          return true;
         }
-        return false;
-      } catch (err) {
-        if ((err as { name?: string })?.name !== 'AbortError') {
-          failedRef.current.add(index);
+
+        decodedCacheRef.current.set(index, decoded);
+        evictDecodedFrames(Math.round(currentFrameRef.current));
+
+        if (!sheetCoveredRef.current) {
+          renderFrame(currentFrameRef.current);
         }
+        return true;
+      } catch {
         return false;
       } finally {
         inFlightDecodeRef.current.delete(index);
-        abortControllersRef.current.delete(index);
       }
     },
-    [evictDistantFrames, renderCanvas]
+    [evictDecodedFrames, renderFrame]
   );
 
-  // Warm all 180 frames early into browser immutable HTTP cache without decoding them all into RAM
-  const startEarlyHttpWarm = useCallback(
-    (mobile: boolean, generation: number) => {
-      const queue: number[] = [];
-      for (let i = 0; i < TOTAL_FRAMES; i += 6) queue.push(i);
-      for (let i = 0; i < TOTAL_FRAMES; i += 1) {
-        if (i % 6 !== 0) queue.push(i);
-      }
-
-      const concurrency = mobile
-        ? WARM_CONCURRENCY_MOBILE
-        : WARM_CONCURRENCY_DESKTOP;
-      let cursor = 0;
-      let active = 0;
-
-      const pump = () => {
-        if (loadGenRef.current !== generation) return;
-        while (active < concurrency && cursor < queue.length) {
-          const idx = queue[cursor];
-          cursor += 1;
-
-          if (
-            warmedRef.current.has(idx) ||
-            cacheRef.current.has(idx) ||
-            failedRef.current.has(idx)
-          ) {
-            continue;
-          }
-
-          active += 1;
-          const url = getFrameUrl(idx + 1, mobile);
-          void fetch(url, { mode: 'cors', cache: 'force-cache' })
-            .then((res) => {
-              if (res.ok) {
-                warmedRef.current.add(idx);
-                return res.arrayBuffer();
-              }
-              return undefined;
-            })
-            .catch(() => {
-              // Silent background prefetch failure
-            })
-            .finally(() => {
-              active -= 1;
-              if (loadGenRef.current === generation) {
-                pump();
-              }
-            });
-        }
-      };
-
-      pump();
-    },
-    []
-  );
-
-  const scheduleWindowDecode = useCallback(
-    (centerIndex: number, reportLoader = false) => {
+  // Decode ahead of the scroll direction inside the bounded cache (32 desktop / 20 mobile)
+  const scheduleDirectionalDecode = useCallback(
+    (centerIndex: number) => {
       if (sheetCoveredRef.current) return;
 
       const generation = loadGenRef.current;
-      const mobile = isMobileRef.current;
-      const concurrency = mobile
+      const { isMobile, frameCount } = metricsRef.current;
+      const maxDecoded = isMobile ? MAX_DECODED_MOBILE : MAX_DECODED_DESKTOP;
+      const concurrency = isMobile
         ? DECODE_CONCURRENCY_MOBILE
         : DECODE_CONCURRENCY_DESKTOP;
+      const dir = scrollDirRef.current;
+
+      const aheadCount = Math.ceil(maxDecoded * 0.68);
+      const behindCount = Math.max(2, maxDecoded - aheadCount - 2);
 
       const queue: number[] = [];
       const seen = new Set<number>();
@@ -489,42 +488,34 @@ export default function BarbershopScrollStage({
       const push = (idx: number) => {
         if (
           idx >= 0 &&
-          idx < TOTAL_FRAMES &&
+          idx < frameCount &&
           !seen.has(idx) &&
-          !cacheRef.current.has(idx) &&
-          !failedRef.current.has(idx)
+          !decodedCacheRef.current.has(idx) &&
+          !inFlightDecodeRef.current.has(idx) &&
+          blobCacheRef.current.has(idx)
         ) {
           seen.add(idx);
           queue.push(idx);
         }
       };
 
+      // Immediate blend pair first
       push(centerIndex);
-      push(0);
-      push(TOTAL_FRAMES - 1);
+      push(centerIndex + dir);
+      push(centerIndex - dir);
 
-      for (let d = 1; d <= BITMAP_WINDOW_RADIUS; d += 1) {
-        if ((centerIndex + d) % 3 === 0) push(centerIndex + d);
-        if ((centerIndex - d) % 3 === 0) push(centerIndex - d);
+      // Bias ahead in the active scroll direction
+      for (let d = 2; d <= aheadCount; d += 1) {
+        push(centerIndex + d * dir);
+      }
+      for (let d = 2; d <= behindCount; d += 1) {
+        push(centerIndex - d * dir);
       }
 
-      for (let d = 1; d <= BITMAP_WINDOW_RADIUS; d += 1) {
-        push(centerIndex + d);
-        push(centerIndex - d);
-      }
-
-      if (queue.length === 0) {
-        if (reportLoader && loaderBarRef.current) {
-          loaderBarRef.current.style.transform = 'scaleX(1)';
-        }
-        return;
-      }
+      if (queue.length === 0) return;
 
       let cursor = 0;
       let active = 0;
-      let done = 0;
-      const loaderTarget = Math.min(queue.length, 6);
-      let loaderFinished = false;
 
       const pump = () => {
         if (loadGenRef.current !== generation || sheetCoveredRef.current) {
@@ -535,26 +526,8 @@ export default function BarbershopScrollStage({
           cursor += 1;
           active += 1;
 
-          void decodeFrame(idx, mobile, generation).finally(() => {
+          void decodeSingleBlob(idx, generation).finally(() => {
             active -= 1;
-            done += 1;
-
-            if (reportLoader && loadGenRef.current === generation) {
-              const ratio = Math.min(1, done / loaderTarget);
-              if (loaderBarRef.current) {
-                loaderBarRef.current.style.transform = `scaleX(${Math.max(0.14, ratio)})`;
-              }
-              if (!loaderFinished && ratio >= 0.5) {
-                loaderFinished = true;
-                window.setTimeout(() => {
-                  if (loaderBarRef.current) {
-                    loaderBarRef.current.style.transform = 'scaleX(1)';
-                  }
-                  setLoaderDone(true);
-                }, 180);
-              }
-            }
-
             if (loadGenRef.current === generation && !sheetCoveredRef.current) {
               pump();
             }
@@ -564,48 +537,193 @@ export default function BarbershopScrollStage({
 
       pump();
     },
-    [decodeFrame]
+    [decodeSingleBlob]
   );
 
-  const resetCacheForBreakpoint = useCallback((mobile: boolean) => {
-    loadGenRef.current += 1;
+  const fetchBlobWithRetry = useCallback(
+    async (
+      index: number,
+      frameCount: number,
+      isMobile: boolean,
+      signal: AbortSignal
+    ): Promise<Blob | null> => {
+      const url = getFrameUrl(index, frameCount, isMobile);
 
-    for (const controller of abortControllersRef.current.values()) {
-      controller.abort();
-    }
-    abortControllersRef.current.clear();
-    inFlightDecodeRef.current.clear();
-    warmedRef.current.clear();
-    failedRef.current.clear();
+      for (let attempt = 0; attempt <= FETCH_MAX_RETRIES; attempt += 1) {
+        if (signal.aborted) return null;
+        try {
+          const res = await fetch(url, {
+            mode: 'cors',
+            signal,
+            cache: 'force-cache',
+          });
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return await res.blob();
+        } catch (err) {
+          if (signal.aborted || (err as { name?: string })?.name === 'AbortError') {
+            return null;
+          }
+          if (attempt < FETCH_MAX_RETRIES) {
+            const delay = RETRY_DELAYS_MS[attempt] ?? 1200;
+            await sleep(delay, signal);
+          }
+        }
+      }
+      return null;
+    },
+    []
+  );
 
-    for (const entry of cacheRef.current.values()) {
-      closeCachedFrame(entry);
-    }
-    cacheRef.current.clear();
+  const startFullBlobPreload = useCallback(
+    (isMobile: boolean, frameCount: number) => {
+      loadGenRef.current += 1;
+      const generation = loadGenRef.current;
 
-    isMobileRef.current = mobile;
-    lastDrawKeyRef.current = '';
-    lastDomStateKeyRef.current = '';
-    lastPrefetchCenterRef.current = -999;
-  }, []);
+      // Cancel previous breakpoint requests & release memory
+      fetchAbortRef.current?.abort();
+      const abortController = new AbortController();
+      fetchAbortRef.current = abortController;
 
-  const resizeCanvas = useCallback(() => {
-    const stage = stageRef.current;
-    const canvas = canvasRef.current;
-    if (!stage || !canvas) return;
+      blobCacheRef.current.clear();
+      failedBlobsRef.current.clear();
+      inFlightDecodeRef.current.clear();
 
-    const rect = stage.getBoundingClientRect();
-    const dpr = getDpr();
-    const nextW = Math.max(1, Math.round(rect.width * dpr));
-    const nextH = Math.max(1, Math.round(rect.height * dpr));
-
-    if (canvas.width !== nextW || canvas.height !== nextH) {
-      canvas.width = nextW;
-      canvas.height = nextH;
+      for (const entry of decodedCacheRef.current.values()) {
+        closeDecoded(entry);
+      }
+      decodedCacheRef.current.clear();
+      rendererRef.current?.resetTextures();
       lastDrawKeyRef.current = '';
-    }
-  }, [getDpr]);
+      lastDecodeCenterRef.current = -999;
 
+      // Show loader bar again while fetching the full set
+      allBlobsLoadedRef.current = false;
+      if (loaderOverlayRef.current) {
+        loaderOverlayRef.current.style.opacity = '1';
+      }
+      if (loaderBarRef.current) {
+        loaderBarRef.current.style.transform = 'scaleX(0)';
+      }
+      if (loaderLabelRef.current) {
+        loaderLabelRef.current.textContent = '0%';
+      }
+
+      const updateProgressUi = () => {
+        const done = blobCacheRef.current.size + failedBlobsRef.current.size;
+        const ratio = Math.min(1, done / Math.max(1, frameCount));
+        if (loaderBarRef.current) {
+          loaderBarRef.current.style.transform = `scaleX(${ratio})`;
+        }
+        if (loaderLabelRef.current) {
+          loaderLabelRef.current.textContent = `${Math.round(ratio * 100)}%`;
+        }
+      };
+
+      const finishHeroUnlock = () => {
+        if (loadGenRef.current !== generation) return;
+        allBlobsLoadedRef.current = true;
+        if (loaderOverlayRef.current) {
+          loaderOverlayRef.current.style.opacity = '0';
+        }
+        scheduleDirectionalDecode(Math.round(currentFrameRef.current));
+        updateDebugHud(performance.now(), true);
+      };
+
+      // Fetch ALL frames: frame 0 first so the first frame renders immediately behind the loader
+      const order: number[] = [0];
+      const seen = new Set<number>([0]);
+
+      for (let i = 1; i < frameCount; i += 1) {
+        if (i % 6 === 0) {
+          order.push(i);
+          seen.add(i);
+        }
+      }
+      for (let i = 1; i < frameCount; i += 1) {
+        if (!seen.has(i)) order.push(i);
+      }
+
+      // Immediately fetch + decode frame 0 so the hero shows frame 0 right away
+      const runAll = async () => {
+        const firstBlob = await fetchBlobWithRetry(
+          0,
+          frameCount,
+          isMobile,
+          abortController.signal
+        );
+        if (loadGenRef.current !== generation || abortController.signal.aborted) {
+          return;
+        }
+
+        if (firstBlob) {
+          blobCacheRef.current.set(0, firstBlob);
+          await decodeSingleBlob(0, generation);
+          renderFrame(0, true);
+        } else {
+          failedBlobsRef.current.add(0);
+        }
+        updateProgressUi();
+        updateDebugHud(performance.now(), true);
+
+        const remaining = order.slice(1);
+        let cursor = 0;
+
+        const worker = async () => {
+          while (
+            cursor < remaining.length &&
+            loadGenRef.current === generation &&
+            !abortController.signal.aborted
+          ) {
+            const idx = remaining[cursor];
+            cursor += 1;
+
+            const blob = await fetchBlobWithRetry(
+              idx,
+              frameCount,
+              isMobile,
+              abortController.signal
+            );
+            if (
+              loadGenRef.current !== generation ||
+              abortController.signal.aborted
+            ) {
+              return;
+            }
+
+            if (blob) {
+              blobCacheRef.current.set(idx, blob);
+            } else {
+              failedBlobsRef.current.add(idx);
+            }
+
+            updateProgressUi();
+            // Decode nearby frames as they arrive while loading
+            if (
+              Math.abs(idx - Math.round(currentFrameRef.current)) <= 6 &&
+              !decodedCacheRef.current.has(idx)
+            ) {
+              void decodeSingleBlob(idx, generation);
+            }
+          }
+        };
+
+        await Promise.all(
+          Array.from({ length: FETCH_CONCURRENCY }, () => worker())
+        );
+
+        if (loadGenRef.current !== generation || abortController.signal.aborted) {
+          return;
+        }
+
+        finishHeroUnlock();
+      };
+
+      void runAll();
+    },
+    [decodeSingleBlob, fetchBlobWithRetry, renderFrame, scheduleDirectionalDecode, updateDebugHud]
+  );
+
+  // Single rAF physics loop with clamped dt (50ms), exp(-dt*8), max glide speed, stop when settled/covered
   const stepAnimation = useCallback(
     (now: number) => {
       rafRef.current = null;
@@ -615,39 +733,63 @@ export default function BarbershopScrollStage({
         return;
       }
 
+      if (fpsWindowStartRef.current === 0) {
+        fpsWindowStartRef.current = now;
+      }
+      fpsFramesRef.current += 1;
+      const elapsedFps = now - fpsWindowStartRef.current;
+      if (elapsedFps >= 500) {
+        currentFpsRef.current = Math.round(
+          (fpsFramesRef.current * 1000) / elapsedFps
+        );
+        fpsFramesRef.current = 0;
+        fpsWindowStartRef.current = now;
+      }
+
       const prevTime = lastRafTimeRef.current || now - 16.67;
-      const dt = Math.min(0.05, Math.max(0.001, (now - prevTime) / 1000));
+      const dt = Math.min(MAX_DT_SEC, Math.max(0.001, (now - prevTime) / 1000));
       lastRafTimeRef.current = now;
 
-      const target = targetProgressRef.current;
-      const current = easedProgressRef.current;
+      const { frameCount } = metricsRef.current;
+      const target = targetFrameRef.current;
+      const current = currentFrameRef.current;
       const diff = target - current;
 
       let next = current;
-      if (Math.abs(diff) < 0.00025) {
+      if (Math.abs(diff) < SETTLE_EPSILON) {
         next = target;
       } else {
-        const alpha = 1 - Math.exp(-dt * 14);
-        next = current + diff * alpha;
+        scrollDirRef.current = diff >= 0 ? 1 : -1;
+        const idealStep = diff * (1 - Math.exp(-dt * DAMPING_RATE));
+        const maxStep = frameCount * MAX_SPEED_FRACTION_PER_SEC * dt;
+        const step =
+          Math.abs(idealStep) > maxStep
+            ? Math.sign(idealStep) * maxStep
+            : idealStep;
+        next = Math.min(frameCount - 1, Math.max(0, current + step));
       }
 
-      easedProgressRef.current = next;
-      renderCanvas(next);
-      updateDomFromProgress(next);
+      currentFrameRef.current = next;
+      renderFrame(next);
+      updateChrome(next);
 
-      const centerIndex = Math.round(next * (TOTAL_FRAMES - 1));
-      if (Math.abs(centerIndex - lastPrefetchCenterRef.current) >= 2) {
-        lastPrefetchCenterRef.current = centerIndex;
-        scheduleWindowDecode(centerIndex, false);
+      const centerIdx = Math.round(next);
+      if (centerIdx !== lastDecodeCenterRef.current) {
+        lastDecodeCenterRef.current = centerIdx;
+        scheduleDirectionalDecode(centerIdx);
       }
 
-      if (Math.abs(target - next) >= 0.00025 && stepAnimationRef.current) {
+      updateDebugHud(now);
+
+      if (Math.abs(target - next) >= SETTLE_EPSILON && stepAnimationRef.current) {
         rafRef.current = window.requestAnimationFrame(stepAnimationRef.current);
       } else {
         lastRafTimeRef.current = 0;
+        fpsFramesRef.current = 0;
+        fpsWindowStartRef.current = 0;
       }
     },
-    [renderCanvas, scheduleWindowDecode, updateDomFromProgress]
+    [renderFrame, scheduleDirectionalDecode, updateChrome, updateDebugHud]
   );
 
   useEffect(() => {
@@ -664,25 +806,23 @@ export default function BarbershopScrollStage({
     }
   }, []);
 
-  const readScrollState = useCallback(() => {
-    const vh = window.innerHeight || 1;
-    const sheetEl = sheetRef.current;
-    const sheetOffsetTop = sheetEl ? sheetEl.offsetTop : (ACTIVE_SCRUB_VH / 100) * vh + vh;
-    const activeScrubPx = Math.max(1, sheetOffsetTop - vh);
+  // Zero layout reads per scroll tick — compares window.scrollY against cached metrics only
+  const onScroll = useCallback(() => {
+    const m = metricsRef.current;
     const scrollY = window.scrollY;
-    const progress = Math.min(Math.max(scrollY / activeScrubPx, 0), 1);
+    const progress = Math.min(Math.max(scrollY / m.activeScrubPx, 0), 1);
+    const nextTarget = progress * (m.frameCount - 1);
 
-    targetProgressRef.current = progress;
+    if (nextTarget !== targetFrameRef.current) {
+      scrollDirRef.current = nextTarget > targetFrameRef.current ? 1 : -1;
+      targetFrameRef.current = nextTarget;
+    }
 
-    const sheetTop = sheetEl ? sheetEl.getBoundingClientRect().top : vh;
-    const covered = sheetTop <= 0;
-    const entered = sheetTop <= vh * 0.92;
+    const covered = scrollY >= m.sheetOffsetTop;
+    const entered = scrollY >= m.sheetOffsetTop - m.vh * 0.92;
 
     sheetCoveredRef.current = covered;
-    if (sheetEnteredRef.current !== entered) {
-      sheetEnteredRef.current = entered;
-      updateDomFromProgress(easedProgressRef.current);
-    }
+    sheetEnteredRef.current = entered;
 
     if (covered) {
       if (rafRef.current !== null) {
@@ -690,51 +830,97 @@ export default function BarbershopScrollStage({
         rafRef.current = null;
         lastRafTimeRef.current = 0;
       }
+      updateChrome(currentFrameRef.current);
       return;
     }
 
     wakeRaf();
-  }, [updateDomFromProgress, wakeRaf]);
+  }, [updateChrome, wakeRaf]);
 
   useEffect(() => {
-    const initialMobile = window.innerWidth < MOBILE_BREAKPOINT;
-    isMobileRef.current = initialMobile;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
 
-    const safetyLoader = window.setTimeout(() => {
-      setLoaderDone(true);
-    }, 1250);
+    const params = new URLSearchParams(window.location.search);
+    const debugOn = params.get('debug') === '1';
+    debugEnabledRef.current = debugOn;
+    if (debugHudRef.current) {
+      debugHudRef.current.style.display = debugOn ? 'block' : 'none';
+    }
 
-    resizeCanvas();
-    readScrollState();
-    easedProgressRef.current = targetProgressRef.current;
-    const startIdx = Math.round(targetProgressRef.current * (TOTAL_FRAMES - 1));
-    lastPrefetchCenterRef.current = startIdx;
-
-    renderCanvas(easedProgressRef.current, true);
-    updateDomFromProgress(easedProgressRef.current);
-    scheduleWindowDecode(startIdx, true);
-    startEarlyHttpWarm(initialMobile, loadGenRef.current);
-
-    const onScroll = () => {
-      readScrollState();
+    const initRenderer = () => {
+      rendererRef.current?.dispose();
+      rendererRef.current = createFrameRenderer(
+        canvas,
+        () => {
+          setForceCanvas2D(true);
+        },
+        forceCanvas2D
+      );
     };
 
-    const onResize = () => {
-      const nextMobile = window.innerWidth < MOBILE_BREAKPOINT;
-      if (nextMobile !== isMobileRef.current) {
-        resetCacheForBreakpoint(nextMobile);
-        startEarlyHttpWarm(nextMobile, loadGenRef.current);
+    initRenderer();
+    cacheMetrics();
+
+    const startMetrics = metricsRef.current;
+    const startScrollY = window.scrollY;
+    const startProgress = Math.min(
+      Math.max(startScrollY / startMetrics.activeScrubPx, 0),
+      1
+    );
+    const startFrame = startProgress * (startMetrics.frameCount - 1);
+    targetFrameRef.current = startFrame;
+    currentFrameRef.current = startFrame;
+    sheetCoveredRef.current = startScrollY >= startMetrics.sheetOffsetTop;
+    sheetEnteredRef.current =
+      startScrollY >= startMetrics.sheetOffsetTop - startMetrics.vh * 0.92;
+
+    updateChrome(startFrame);
+    updateDebugHud(performance.now(), true);
+
+    if (!allBlobsLoadedRef.current) {
+      startFullBlobPreload(startMetrics.isMobile, startMetrics.frameCount);
+    } else {
+      lastDrawKeyRef.current = '';
+      lastDecodeCenterRef.current = -999;
+      scheduleDirectionalDecode(Math.round(startFrame));
+      renderFrame(startFrame, true);
+    }
+
+    let prevWidth = startMetrics.vw;
+    let prevHeight = startMetrics.vh;
+
+    const handleResize = () => {
+      const nextW = window.innerWidth || 1;
+      const nextH = window.innerHeight || 1;
+      const widthChanged = Math.abs(nextW - prevWidth) > 1;
+      const heightDelta = Math.abs(nextH - prevHeight);
+
+      // Ignore mobile browser address-bar height-only resizes under 120px
+      if (!widthChanged && heightDelta < MIN_HEIGHT_RESIZE_PX) {
+        return;
       }
-      resizeCanvas();
-      readScrollState();
-      lastDomStateKeyRef.current = '';
-      renderCanvas(easedProgressRef.current, true);
-      updateDomFromProgress(easedProgressRef.current);
-      const idx = Math.round(easedProgressRef.current * (TOTAL_FRAMES - 1));
-      scheduleWindowDecode(idx, false);
+
+      const prevIsMobile = metricsRef.current.isMobile;
+      prevWidth = nextW;
+      prevHeight = nextH;
+
+      cacheMetrics();
+      const m = metricsRef.current;
+
+      if (m.isMobile !== prevIsMobile) {
+        startFullBlobPreload(m.isMobile, m.frameCount);
+      } else {
+        lastDrawKeyRef.current = '';
+        lastDomStateKeyRef.current = '';
+        renderFrame(currentFrameRef.current, true);
+        updateChrome(currentFrameRef.current);
+      }
+
+      onScroll();
     };
 
-    const onVisibilityChange = () => {
+    const handleVisibilityChange = () => {
       if (document.hidden) {
         if (rafRef.current !== null) {
           window.cancelAnimationFrame(rafRef.current);
@@ -742,46 +928,57 @@ export default function BarbershopScrollStage({
           lastRafTimeRef.current = 0;
         }
       } else {
-        readScrollState();
+        onScroll();
       }
     };
 
     window.addEventListener('scroll', onScroll, { passive: true });
-    window.addEventListener('resize', onResize, { passive: true });
-    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('resize', handleResize, { passive: true });
+    document.addEventListener('visibilitychange', handleVisibilityChange);
 
-    const cacheAtMount = cacheRef.current;
-    const controllersAtMount = abortControllersRef.current;
+    const decodedAtMount = decodedCacheRef.current;
+    const inFlightAtMount = inFlightDecodeRef.current;
 
     return () => {
-      window.clearTimeout(safetyLoader);
       loadGenRef.current += 1;
+      fetchAbortRef.current?.abort();
       if (rafRef.current !== null) {
         window.cancelAnimationFrame(rafRef.current);
         rafRef.current = null;
       }
-      for (const controller of controllersAtMount.values()) {
-        controller.abort();
+      for (const entry of decodedAtMount.values()) {
+        closeDecoded(entry);
       }
-      controllersAtMount.clear();
-      for (const entry of cacheAtMount.values()) {
-        closeCachedFrame(entry);
-      }
-      cacheAtMount.clear();
+      decodedAtMount.clear();
+      inFlightAtMount.clear();
+      rendererRef.current?.dispose();
+      rendererRef.current = null;
 
       window.removeEventListener('scroll', onScroll);
-      window.removeEventListener('resize', onResize);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('resize', handleResize);
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
   }, [
-    readScrollState,
-    renderCanvas,
-    resetCacheForBreakpoint,
-    resizeCanvas,
-    scheduleWindowDecode,
-    startEarlyHttpWarm,
-    updateDomFromProgress,
+    cacheMetrics,
+    forceCanvas2D,
+    onScroll,
+    renderFrame,
+    scheduleDirectionalDecode,
+    startFullBlobPreload,
+    updateChrome,
+    updateDebugHud,
   ]);
+
+  // Release cached blobs only when the whole stage unmounts (preserve across WebGL context loss)
+  useEffect(() => {
+    const blobsAtMount = blobCacheRef.current;
+    const failedAtMount = failedBlobsRef.current;
+    return () => {
+      blobsAtMount.clear();
+      failedAtMount.clear();
+      allBlobsLoadedRef.current = false;
+    };
+  }, []);
 
   const handleNavJump = (href: string) => {
     setMobileMenuOpen(false);
@@ -797,39 +994,41 @@ export default function BarbershopScrollStage({
   };
 
   const handleJumpToRatio = (ratio: number) => {
-    const vh = window.innerHeight || 1;
-    const sheetOffsetTop = sheetRef.current
-      ? sheetRef.current.offsetTop
-      : (ACTIVE_SCRUB_VH / 100) * vh + vh;
-    const activeScrubPx = Math.max(1, sheetOffsetTop - vh);
+    const activeScrubPx = metricsRef.current.activeScrubPx;
     window.scrollTo({ top: activeScrubPx * ratio, behavior: 'smooth' });
   };
 
   return (
     <div id="showcase" className="relative w-full">
-      {/* Intro loader with filling gold hairline */}
-      <AnimatePresence>
-        {!loaderDone ? (
-          <motion.div
-            key="shema-loader"
-            initial={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            transition={{ duration: 0.45, ease: CLIPPED_REVEAL_EASE }}
-            aria-label="በመጫን ላይ"
-            className="fixed inset-0 z-[80] flex flex-col items-center justify-center bg-[#070707] px-6 text-[#F1EEE8]"
+      {/* Debug HUD (?debug=1) updated directly via ref */}
+      <div
+        ref={debugHudRef}
+        aria-live="off"
+        style={{ display: 'none' }}
+        className="pointer-events-none fixed left-3 top-[72px] z-[90] rounded bg-[#070707]/88 px-2.5 py-1 font-mono text-[11px] font-bold text-[#C8994A] tabular-nums lg:top-[80px]"
+      />
+
+      {/* Thin progress loader keeping frame 0 completely visible */}
+      <div
+        ref={loaderOverlayRef}
+        aria-label="በመጫን ላይ"
+        className="pointer-events-none fixed inset-x-0 top-0 z-[75] flex flex-col transition-opacity duration-300"
+      >
+        <div className="h-[3px] w-full overflow-hidden bg-[#17110D]/20">
+          <div
+            ref={loaderBarRef}
+            className="h-full w-full origin-left scale-x-0 bg-[#C8994A] transition-transform duration-150 ease-out"
+          />
+        </div>
+        <div className="flex justify-end px-4 pt-[68px] sm:px-8 lg:px-10 lg:pt-[76px]">
+          <span
+            ref={loaderLabelRef}
+            className="rounded bg-[#070707]/85 px-2 py-0.5 text-[11px] font-bold text-[#C8994A] tabular-nums"
           >
-            <p className="text-3xl font-black tracking-[-0.02em] sm:text-4xl">
-              ሸማ ባርበር
-            </p>
-            <div className="mt-7 h-[2px] w-48 overflow-hidden bg-[#F1EEE8]/15 sm:w-64">
-              <div
-                ref={loaderBarRef}
-                className="h-full w-full origin-left scale-x-[0.14] bg-[#C8994A] transition-transform duration-200 ease-out"
-              />
-            </div>
-          </motion.div>
-        ) : null}
-      </AnimatePresence>
+            0%
+          </span>
+        </div>
+      </div>
 
       {/* Fixed Header updated purely via data-theme DOM attribute (zero scroll re-renders) */}
       <header
@@ -959,19 +1158,20 @@ export default function BarbershopScrollStage({
         </div>
       </aside>
 
-      {/* Sticky 100dvh Canvas Stage */}
+      {/* Sticky 100svh Canvas Stage (stable when mobile browser bars collapse/expand) */}
       <div
         ref={stageRef}
-        className="sticky top-0 z-0 h-[100dvh] w-full overflow-hidden bg-white transition-colors duration-200"
+        className="sticky top-0 z-0 h-[100svh] w-full overflow-hidden bg-white transition-colors duration-200"
       >
         <canvas
+          key={forceCanvas2D ? 'canvas-2d' : 'canvas-webgl'}
           ref={canvasRef}
           role="img"
           aria-label="ሸማ ባርበር"
           className="block h-full w-full"
         />
 
-        {/* All 6 floating style cards pre-mounted once; toggled via transform/opacity refs (zero scroll re-renders) */}
+        {/* All 6 floating style cards pre-mounted once; toggled via transform/opacity refs only */}
         {BARBERSHOP_STYLES.map((styleItem, idx) => (
           <div
             key={styleItem.id}
@@ -997,7 +1197,7 @@ export default function BarbershopScrollStage({
           </div>
         ))}
 
-        {/* Small scroll hint at the very bottom (only element over animation) */}
+        {/* Small scroll hint at the very bottom */}
         <div
           ref={scrollCueRef}
           style={{
@@ -1021,16 +1221,16 @@ export default function BarbershopScrollStage({
         </div>
       </div>
 
-      {/* 900dvh scroll track spacer */}
+      {/* 900svh scroll track spacer */}
       <div
         aria-hidden="true"
-        className="pointer-events-none h-[900dvh] w-full"
+        className="pointer-events-none h-[900svh] w-full"
       />
 
       {/* Full-width SQUARE solid black #070707 sheet sliding up over the pinned last frame */}
       <div
         ref={sheetRef}
-        className="relative z-20 -mt-[100dvh] w-full overflow-x-clip rounded-none bg-[#070707] text-[#F1EEE8]"
+        className="relative z-20 -mt-[100svh] w-full overflow-x-clip rounded-none bg-[#070707] text-[#F1EEE8]"
       >
         {children}
       </div>
